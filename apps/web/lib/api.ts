@@ -1,5 +1,6 @@
 import {
   DpoCandidate,
+  DpoApproveResponse,
   MetricsStats,
   SessionDetail,
   SessionSummary,
@@ -40,3 +41,18 @@ export async function getPendingCandidates(): Promise<DpoCandidate[]> {
   return fetchJson<DpoCandidate[]>("/api/dataset/pending");
 }
 
+export async function approveCandidate(candidateId: number): Promise<DpoApproveResponse | null> {
+  try {
+    const response = await fetch(`${API_BASE}/api/dataset/${candidateId}/approve`, {
+      method: "POST",
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return (await response.json()) as DpoApproveResponse;
+  } catch {
+    return null;
+  }
+}

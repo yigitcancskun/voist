@@ -1,9 +1,17 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { startTransition, useEffect, useState, type CSSProperties } from "react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { AiBrainIcon, Alert02Icon } from "@hugeicons/core-free-icons";
 import { motion } from "framer-motion";
-import { Activity, AlertTriangle, BrainCircuit, Gauge, Radio } from "lucide-react";
 
+import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { AppSidebar } from "@/components/dashboard/app-sidebar";
+import { ApprovalQueue } from "@/components/dashboard/approval-queue";
+import { KpiStrip } from "@/components/dashboard/kpi-strip";
+import { SessionInspector } from "@/components/dashboard/session-inspector";
+import { SessionWorkspace } from "@/components/dashboard/session-workspace";
 import type {
   DpoCandidate,
   MetricsStats,
@@ -11,6 +19,7 @@ import type {
   SessionSummary,
   SocketEvent,
 } from "@/lib/types";
+import { approveCandidate, getMetrics, getSessionDetail } from "@/lib/api";
 
 type DashboardShellProps = {
   initialMetrics: MetricsStats;
@@ -36,6 +45,8 @@ export function DashboardShell({
   const [emotionTrail, setEmotionTrail] = useState<number[]>(() => [50, 52, 51, 56, 54, 58]);
   const [connectionState, setConnectionState] = useState<"LIVE" | "OFFLINE">("OFFLINE");
 
+  const selectedSessionId = detail?.session.id ?? sessions[0]?.id ?? null;
+
   useEffect(() => {
     const ws = new WebSocket(`${WS_BASE}/ws/live-session`);
 
@@ -52,327 +63,146 @@ export function DashboardShell({
 
       if (incoming.type === "llm.token") {
         const token = String(incoming.payload.token ?? "");
-        setStreamTokens((current) => [...current.slice(-18), token]);
+        setStreamTokens((current) => [...current.slice(-24), token]);
       }
 
       if (incoming.type === "emotion.update") {
         const nextScore = Number(incoming.payload.emotion_score ?? 50);
-        setEmotionTrail((current) => [...current.slice(-23), nextScore]);
+        setEmotionTrail((current) => [...current.slice(-29), nextScore]);
       }
 
       if (incoming.type === "session.state") {
         const state = String(incoming.payload.state ?? "");
-        setSessions((current) =>
-          current.map((session) =>
+        setSessions((current) => {
+          const existing = current.find((session) => session.id === incoming.session_id);
+          if (!existing) {
+            return current;
+          }
+          return current.map((session) =>
             session.id === incoming.session_id ? { ...session, state } : session,
-          ),
-        );
-
-        const response = await fetch(`${API_BASE}/api/sessions/${incoming.session_id}`, {
-          cache: "no-store",
+          );
         });
-        if (response.ok) {
-          const nextDetail = (await response.json()) as SessionDetail;
-          setDetail(nextDetail);
-        }
+
+        await Promise.all([selectSession(incoming.session_id), refreshMetrics()]);
       }
     };
 
     return () => ws.close();
   }, []);
 
-  const kpiItems = useMemo(
-    () => [
-      {
-        label: "Balanced accuracy",
-        value:
-          metrics.balanced_accuracy === null ? "n/a" : metrics.balanced_accuracy.toFixed(2),
-        icon: BrainCircuit,
-      },
-      {
-        label: "Avg latency",
-        value:
-          metrics.average_latency_ms === null
-            ? "n/a"
-            : `${Math.round(metrics.average_latency_ms)} ms`,
-        icon: Gauge,
-      },
-      {
-        label: "Handoff rate",
-        value: `${(metrics.handoff_rate * 100).toFixed(1)}%`,
-        icon: AlertTriangle,
-      },
-      {
-        label: "Live sessions",
-        value: String(metrics.active_sessions),
-        icon: Activity,
-      },
-    ],
-    [metrics],
-  );
+  async function selectSession(sessionId: string) {
+    const nextDetail = await getSessionDetail(sessionId);
+    if (!nextDetail) {
+      return;
+    }
+
+    startTransition(() => {
+      setDetail(nextDetail);
+    });
+  }
+
+  async function refreshMetrics() {
+    try {
+      const nextMetrics = await getMetrics();
+      setMetrics(nextMetrics);
+    } catch {
+      return;
+    }
+  }
+
+  async function refreshSessionList() {
+    const response = await fetch(`${API_BASE}/api/sessions/live`, { cache: "no-store" });
+    if (!response.ok) {
+      return;
+    }
+
+    const nextSessions = (await response.json()) as SessionSummary[];
+    setSessions(nextSessions);
+  }
+
+  async function handleApprove(candidateId: number) {
+    const approved = await approveCandidate(candidateId);
+    if (!approved) {
+      return;
+    }
+
+    setCandidates((current) => current.filter((candidate) => candidate.id !== candidateId));
+    await refreshMetrics();
+  }
 
   return (
-    <main className="min-h-screen px-4 py-4 md:px-8">
-      <div className="mx-auto grid min-h-[calc(100vh-2rem)] max-w-[1600px] grid-cols-1 gap-4 border border-grid/60 bg-ink/80 p-4 shadow-panel backdrop-blur md:grid-cols-[300px_minmax(0,1fr)_360px]">
-        <aside className="flex flex-col gap-4 border border-grid/70 bg-steel/40 p-4">
-          <div className="border-b border-grid/70 pb-4">
-            <div className="flex items-center justify-between">
-              <p className="font-mono text-xs uppercase tracking-[0.32em] text-mist">
-                voist
-              </p>
-              <div className="flex items-center gap-2 text-xs text-signal">
-                <Radio className="h-4 w-4" />
-                {connectionState}
-              </div>
-            </div>
-            <h1 className="mt-3 max-w-[12ch] font-display text-4xl leading-none text-white">
-              Live session control
-            </h1>
-            <p className="mt-3 max-w-[28ch] text-sm leading-6 text-mist">
-              Session state, token flow and approval queue in one operating surface.
-            </p>
-          </div>
-
+    <div
+      className="grid min-h-svh w-full gap-4 p-4 md:p-6 xl:grid-cols-[var(--sidebar-width)_minmax(0,1fr)]"
+      style={
+        {
+          "--sidebar-width": "clamp(22rem, 29vw, 30rem)",
+        } as CSSProperties
+      }
+    >
+      <AppSidebar
+        connectionState={connectionState}
+        onRefresh={refreshSessionList}
+        onSelectSession={selectSession}
+        queueCount={candidates.length}
+        selectedSessionId={selectedSessionId}
+        sessions={sessions}
+      />
+      <motion.header
+        initial={{ opacity: 0, y: 10 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.35 }}
+        className="relative rounded-[2rem] border border-border/80 bg-card/90 px-6 py-5 shadow-sm backdrop-blur"
+      >
+        <div className="absolute inset-x-0 top-0 h-40 bg-[radial-gradient(circle_at_top,_hsl(var(--primary)/0.10),_transparent_55%)]" />
+        <div className="relative flex flex-col gap-4">
           <div className="space-y-3">
-            <div className="flex items-center justify-between border-b border-grid/60 pb-2">
-              <h2 className="font-mono text-xs uppercase tracking-[0.3em] text-mist">
-                Active sessions
-              </h2>
-              <span className="text-xs text-mist">{sessions.length}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="outline" className="h-10 rounded-full px-4 text-base font-semibold">
+                <HugeiconsIcon icon={AiBrainIcon} data-icon="inline-start" strokeWidth={1.8} />
+                voist
+              </Badge>
             </div>
-            {sessions.length === 0 ? (
-              <p className="text-sm text-mist">No live sessions.</p>
-            ) : (
-              sessions.map((session) => (
-                <button
-                  key={session.id}
-                  type="button"
-                  onClick={async () => {
-                    const response = await fetch(`${API_BASE}/api/sessions/${session.id}`, {
-                      cache: "no-store",
-                    });
-                    if (response.ok) {
-                      const nextDetail = (await response.json()) as SessionDetail;
-                      setDetail(nextDetail);
-                    }
-                  }}
-                  className="w-full border border-grid/70 px-3 py-3 text-left transition hover:border-signal/60 hover:bg-signal/5"
-                >
-                  <p className="truncate font-mono text-xs text-mist">{session.id}</p>
-                  <div className="mt-2 flex items-center justify-between">
-                    <span className="text-sm text-white">{session.state}</span>
-                    <span
-                      className={`font-mono text-xs ${
-                        session.latest_emotion_delta >= 0 ? "text-signal" : "text-ember"
-                      }`}
-                    >
-                      {session.latest_emotion_delta >= 0 ? "+" : ""}
-                      {session.latest_emotion_delta}
-                    </span>
-                  </div>
-                </button>
-              ))
-            )}
-          </div>
-        </aside>
-
-        <section className="flex flex-col gap-4 border border-grid/70 bg-steel/25 p-4">
-          <div className="grid gap-3 border-b border-grid/60 pb-4 md:grid-cols-4">
-            {kpiItems.map((item, index) => (
-              <motion.div
-                key={item.label}
-                initial={{ opacity: 0, y: 12 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: 0.06 * index, duration: 0.35 }}
-                className="border border-grid/70 px-3 py-4"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11px] uppercase tracking-[0.28em] text-mist">
-                    {item.label}
-                  </span>
-                  <item.icon className="h-4 w-4 text-signal" />
-                </div>
-                <p className="mt-4 font-display text-3xl text-white">{item.value}</p>
-              </motion.div>
-            ))}
-          </div>
-
-          <div className="grid flex-1 gap-4 md:grid-cols-[minmax(0,1fr)_280px]">
-            <div className="flex min-h-[420px] flex-col border border-grid/70 p-4">
-              <div className="flex items-center justify-between border-b border-grid/60 pb-3">
-                <div>
-                  <h2 className="font-mono text-xs uppercase tracking-[0.3em] text-mist">
-                    Transcript and state
-                  </h2>
-                  <p className="mt-2 text-sm text-mist">
-                    Selected session, token stream and handoff trace.
-                  </p>
-                </div>
-                <span className="text-sm text-white">
-                  {detail?.session.state ?? "No session selected"}
-                </span>
-              </div>
-
-              <div className="grid flex-1 gap-4 pt-4 md:grid-cols-[minmax(0,1fr)_240px]">
-                <div className="space-y-3 overflow-auto pr-2">
-                  {detail?.turns.length ? (
-                    detail.turns.map((turn) => (
-                      <div key={`${turn.created_at}-${turn.content}`} className="border-l border-grid pl-4">
-                        <p className="font-mono text-[11px] uppercase tracking-[0.28em] text-mist">
-                          {turn.role}
-                        </p>
-                        <p className="mt-2 text-sm leading-7 text-white/90">{turn.content}</p>
-                      </div>
-                    ))
-                  ) : (
-                    <p className="text-sm text-mist">Transcript waiting for a live session.</p>
-                  )}
-                </div>
-
-                <div className="border border-grid/70 bg-ink/50 p-4">
-                  <div className="flex items-center justify-between">
-                    <p className="font-mono text-[11px] uppercase tracking-[0.28em] text-mist">
-                      Token stream
-                    </p>
-                    <span className="h-px w-16 animate-pulseLine bg-signal" />
-                  </div>
-                  <div className="mt-4 flex flex-wrap gap-2 text-sm leading-7 text-white/90">
-                    {streamTokens.length ? (
-                      streamTokens.map((token, index) => (
-                        <motion.span
-                          key={`${token}-${index}`}
-                          initial={{ opacity: 0, y: 10 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.2 }}
-                          className="border border-grid/60 px-2 py-1"
-                        >
-                          {token}
-                        </motion.span>
-                      ))
-                    ) : (
-                      <span className="text-mist">No streamed tokens yet.</span>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-4">
-              <div className="border border-grid/70 p-4">
-                <div className="border-b border-grid/60 pb-3">
-                  <h2 className="font-mono text-xs uppercase tracking-[0.3em] text-mist">
-                    Emotion trend
-                  </h2>
-                  <p className="mt-2 text-sm text-mist">
-                    Session score trace from incoming audio.
-                  </p>
-                </div>
-                <div className="mt-6 flex h-40 items-end gap-2">
-                  {emotionTrail.map((value, index) => (
-                    <motion.div
-                      key={`${value}-${index}`}
-                      initial={{ height: 0 }}
-                      animate={{ height: `${Math.max(16, value)}%` }}
-                      transition={{ duration: 0.4, delay: index * 0.015 }}
-                      className={`flex-1 ${
-                        value >= 50 ? "bg-signal/90" : "bg-ember/90"
-                      }`}
-                    />
-                  ))}
-                </div>
-              </div>
-
-              <div className="border border-grid/70 p-4">
-                <div className="border-b border-grid/60 pb-3">
-                  <h2 className="font-mono text-xs uppercase tracking-[0.3em] text-mist">
-                    Approval queue
-                  </h2>
-                  <p className="mt-2 text-sm text-mist">
-                    Pending DPO pairs waiting for operator approval.
-                  </p>
-                </div>
-                <div className="mt-4 space-y-4">
-                  {candidates.length === 0 ? (
-                    <p className="text-sm text-mist">No pending candidates.</p>
-                  ) : (
-                    candidates.map((candidate) => (
-                      <motion.div
-                        key={candidate.id}
-                        initial={{ opacity: 0, x: 16 }}
-                        animate={{ opacity: 1, x: 0 }}
-                        className="border border-grid/60 p-3"
-                      >
-                        <p className="font-mono text-[11px] uppercase tracking-[0.28em] text-mist">
-                          Session {candidate.session_id.slice(0, 8)}
-                        </p>
-                        <p className="mt-3 text-sm text-white">{candidate.prompt}</p>
-                        <div className="mt-3 grid gap-2 text-xs text-mist">
-                          <p>Chosen: {candidate.chosen}</p>
-                          <p>Rejected: {candidate.rejected}</p>
-                        </div>
-                        <button
-                          type="button"
-                          className="mt-4 border border-signal/60 px-3 py-2 text-xs uppercase tracking-[0.28em] text-signal transition hover:bg-signal hover:text-ink"
-                          onClick={async () => {
-                            const response = await fetch(
-                              `${API_BASE}/api/dataset/${candidate.id}/approve`,
-                              {
-                                method: "POST",
-                              },
-                            );
-                            if (response.ok) {
-                              setCandidates((current) =>
-                                current.filter((entry) => entry.id !== candidate.id),
-                              );
-                            }
-                          }}
-                        >
-                          Approve
-                        </button>
-                      </motion.div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <aside className="flex flex-col gap-4 border border-grid/70 bg-steel/35 p-4">
-          <div className="border-b border-grid/60 pb-3">
-            <p className="font-mono text-xs uppercase tracking-[0.3em] text-mist">
-              Operator rail
-            </p>
-            <h2 className="mt-3 font-display text-3xl leading-none text-white">
-              Decision context
-            </h2>
-          </div>
-
-          <div className="space-y-4 text-sm text-mist">
-            <div className="border border-grid/60 p-4">
-              <p className="font-mono text-[11px] uppercase tracking-[0.28em] text-mist">
-                Handoff status
-              </p>
-              <p className="mt-3 text-lg text-white">{detail?.session.handoff_reason ?? "No handoff"}</p>
-            </div>
-            <div className="border border-grid/60 p-4">
-              <p className="font-mono text-[11px] uppercase tracking-[0.28em] text-mist">
-                Judge mean
-              </p>
-              <p className="mt-3 text-lg text-white">
-                {metrics.judge_score_mean === null ? "n/a" : metrics.judge_score_mean.toFixed(1)}
+            <div className="space-y-2">
+              <h1 className="max-w-4xl text-3xl font-semibold tracking-tight text-foreground md:text-4xl">
+                Voice QA, handoff, and DPO review in one operator workspace.
+              </h1>
+              <p className="max-w-3xl text-sm leading-6 text-muted-foreground">
+                Monitor live sessions, streamed tokens, emotion shifts, and approval workload without
+                fragmenting the operating surface.
               </p>
             </div>
-            <div className="border border-grid/60 p-4">
-              <p className="font-mono text-[11px] uppercase tracking-[0.28em] text-mist">
-                Queue pressure
-              </p>
-              <p className="mt-3 text-lg text-white">{candidates.length} approvals pending</p>
-            </div>
           </div>
-        </aside>
+
+          {connectionState === "OFFLINE" ? (
+            <Alert className="border-border/80 bg-background/70 px-4 py-3">
+              <HugeiconsIcon icon={Alert02Icon} strokeWidth={1.8} />
+              <AlertTitle>WebSocket stream unavailable</AlertTitle>
+              <AlertDescription>
+                The live backend stream is offline. Token output and emotion telemetry are paused.
+              </AlertDescription>
+            </Alert>
+          ) : null}
+        </div>
+      </motion.header>
+
+      <div className="xl:col-span-2">
+        <KpiStrip metrics={metrics} />
       </div>
-    </main>
+
+      <main className="min-w-0 xl:col-span-2">
+        <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_25rem]">
+          <SessionWorkspace
+            connectionState={connectionState}
+            detail={detail}
+            emotionTrail={emotionTrail}
+            streamTokens={streamTokens}
+          />
+          <div className="grid gap-4">
+            <SessionInspector detail={detail} metrics={metrics} />
+            <ApprovalQueue candidates={candidates} onApprove={handleApprove} />
+          </div>
+        </div>
+      </main>
+    </div>
   );
 }
-

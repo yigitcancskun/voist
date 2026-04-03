@@ -1,38 +1,116 @@
+@import "tw-animate-css";
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  color-scheme: dark;
+@layer base {
+  .theme {
+    --font-heading: var(--font-sans);
+    --font-sans: var(--font-sans);
+    --font-mono: var(--font-mono);
+  }
+  :root {
+    --font-sans: "Inter", "SF Pro Display", "Segoe UI", sans-serif;
+    --font-mono: "IBM Plex Mono", "SF Mono", "Menlo", monospace;
+    --background: oklch(0.98 0.008 220);
+    --foreground: oklch(0.23 0.02 238);
+    --card: oklch(0.995 0.003 220);
+    --card-foreground: oklch(0.23 0.02 238);
+    --popover: oklch(0.995 0.003 220);
+    --popover-foreground: oklch(0.23 0.02 238);
+    --primary: oklch(0.68 0.13 201);
+    --primary-foreground: oklch(0.99 0.003 220);
+    --secondary: oklch(0.95 0.01 220);
+    --secondary-foreground: oklch(0.28 0.02 238);
+    --muted: oklch(0.955 0.006 220);
+    --muted-foreground: oklch(0.52 0.02 238);
+    --accent: oklch(0.94 0.02 200);
+    --accent-foreground: oklch(0.24 0.02 238);
+    --destructive: oklch(0.62 0.2 25);
+    --border: oklch(0.89 0.01 220);
+    --input: oklch(0.89 0.01 220);
+    --ring: oklch(0.68 0.13 201 / 45%);
+    --chart-1: oklch(0.76 0.1 212);
+    --chart-2: oklch(0.73 0.15 186);
+    --chart-3: oklch(0.66 0.14 176);
+    --chart-4: oklch(0.78 0.1 164);
+    --chart-5: oklch(0.58 0.12 191);
+    --radius: 0.625rem;
+    --sidebar: oklch(0.965 0.008 220);
+    --sidebar-foreground: oklch(0.24 0.02 238);
+    --sidebar-primary: oklch(0.68 0.13 201);
+    --sidebar-primary-foreground: oklch(0.99 0.003 220);
+    --sidebar-accent: oklch(0.95 0.012 200);
+    --sidebar-accent-foreground: oklch(0.24 0.02 238);
+    --sidebar-border: oklch(0.88 0.012 220);
+    --sidebar-ring: oklch(0.68 0.13 201 / 45%);
+  }
+  .dark {
+    --background: oklch(0.17 0.015 248);
+    --foreground: oklch(0.97 0.008 240);
+    --card: oklch(0.215 0.015 248);
+    --card-foreground: oklch(0.97 0.008 240);
+    --popover: oklch(0.205 0.015 248);
+    --popover-foreground: oklch(0.97 0.008 240);
+    --primary: oklch(0.72 0.15 186);
+    --primary-foreground: oklch(0.16 0.01 248);
+    --secondary: oklch(0.26 0.014 248);
+    --secondary-foreground: oklch(0.96 0.008 240);
+    --muted: oklch(0.245 0.014 248);
+    --muted-foreground: oklch(0.74 0.012 240);
+    --accent: oklch(0.28 0.018 248);
+    --accent-foreground: oklch(0.97 0.008 240);
+    --destructive: oklch(0.69 0.2 27);
+    --border: oklch(0.34 0.018 247 / 56%);
+    --input: oklch(0.32 0.018 247 / 65%);
+    --ring: oklch(0.72 0.15 186 / 45%);
+    --chart-1: oklch(0.78 0.11 220);
+    --chart-2: oklch(0.73 0.15 186);
+    --chart-3: oklch(0.67 0.14 165);
+    --chart-4: oklch(0.71 0.17 44);
+    --chart-5: oklch(0.72 0.16 17);
+    --sidebar: oklch(0.195 0.015 248);
+    --sidebar-foreground: oklch(0.96 0.008 240);
+    --sidebar-primary: oklch(0.72 0.15 186);
+    --sidebar-primary-foreground: oklch(0.16 0.01 248);
+    --sidebar-accent: oklch(0.25 0.015 248);
+    --sidebar-accent-foreground: oklch(0.97 0.008 240);
+    --sidebar-border: oklch(0.34 0.018 247 / 56%);
+    --sidebar-ring: oklch(0.72 0.15 186 / 45%);
+  }
+  html {
+    color-scheme: light;
+    font-family: var(--font-sans), sans-serif;
+  }
+  * {
+    border-color: var(--border);
+    outline-color: color-mix(in oklab, var(--ring) 50%, transparent);
+  }
+  body {
+    background-color: var(--background);
+    color: var(--foreground);
+    background-image:
+      radial-gradient(circle at top, color-mix(in oklab, var(--primary) 10%, transparent), transparent 30%),
+      linear-gradient(180deg, transparent, var(--background)),
+      linear-gradient(color-mix(in oklab, var(--border) 55%, transparent) 1px, transparent 1px),
+      linear-gradient(90deg, color-mix(in oklab, var(--border) 55%, transparent) 1px, transparent 1px);
+    background-position: center top, center, center, center;
+    background-size: auto, auto, 52px 52px, 52px 52px;
+  }
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+  button {
+    font: inherit;
+  }
+  code,
+  pre,
+  kbd,
+  samp {
+    font-family: var(--font-mono), monospace;
+  }
+  * {
+    box-sizing: border-box;
+  }
 }
-
-* {
-  box-sizing: border-box;
-}
-
-html {
-  background:
-    radial-gradient(circle at top left, rgba(156, 246, 209, 0.08), transparent 28%),
-    linear-gradient(180deg, #060b11 0%, #0b1219 100%);
-}
-
-body {
-  margin: 0;
-  min-height: 100vh;
-  color: #f5f7fa;
-  background-image:
-    linear-gradient(rgba(143, 166, 190, 0.08) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(143, 166, 190, 0.08) 1px, transparent 1px);
-  background-size: 56px 56px;
-  font-family: var(--font-space-grotesk), sans-serif;
-}
-
-a {
-  color: inherit;
-  text-decoration: none;
-}
-
-button {
-  font: inherit;
-}
-

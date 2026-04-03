@@ -38,9 +38,14 @@ export type DpoCandidate = {
   created_at: string;
 };
 
+export type DpoApproveResponse = {
+  candidate_id: number;
+  status: string;
+  approved_at: string;
+};
+
 export type SocketEvent = {
   type: string;
   session_id: string;
   payload: Record<string, unknown>;
 };
-

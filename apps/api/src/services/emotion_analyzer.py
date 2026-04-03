@@ -1,10 +1,9 @@
 from dataclasses import dataclass
 from io import BytesIO
 from threading import Lock
+from typing import Any
 
 import numpy as np
-import torch
-import torchaudio
 from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
 
 from src.core.config import Settings
@@ -24,6 +23,8 @@ class EmotionAnalyzerService:
         self._extractor = None
         self._model = None
         self._lock = Lock()
+        self._torch: Any | None = None
+        self._torchaudio: Any | None = None
 
     def warmup(self) -> None:
         self._ensure_model()
@@ -34,11 +35,12 @@ class EmotionAnalyzerService:
         session_score: int,
         sample_rate: int | None = None,
     ) -> EmotionAnalysisResult:
+        torch = self._get_torch()
         waveform, detected_rate = self._decode_audio(audio_bytes, sample_rate)
         extractor, model = self._ensure_model()
         target_rate = extractor.sampling_rate
         if detected_rate != target_rate:
-            waveform = torchaudio.functional.resample(waveform, detected_rate, target_rate)
+            waveform = self._get_torchaudio().functional.resample(waveform, detected_rate, target_rate)
 
         if waveform.ndim > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
@@ -71,9 +73,10 @@ class EmotionAnalyzerService:
             updated_session_score=updated_score,
         )
 
-    def _decode_audio(self, audio_bytes: bytes, sample_rate: int | None) -> tuple[torch.Tensor, int]:
+    def _decode_audio(self, audio_bytes: bytes, sample_rate: int | None):
+        torch = self._get_torch()
         try:
-            waveform, detected_rate = torchaudio.load(BytesIO(audio_bytes))
+            waveform, detected_rate = self._get_torchaudio().load(BytesIO(audio_bytes))
             return waveform, detected_rate
         except Exception:
             if sample_rate is None:
@@ -93,3 +96,24 @@ class EmotionAnalyzerService:
                 self._model.eval()
         return self._extractor, self._model
 
+    def _get_torch(self):
+        if self._torch is None:
+            try:
+                import torch
+            except ModuleNotFoundError as exc:
+                raise RuntimeError(
+                    "PyTorch kurulu degil. `uv sync` sonrasi ortamda `torch` olmali."
+                ) from exc
+            self._torch = torch
+        return self._torch
+
+    def _get_torchaudio(self):
+        if self._torchaudio is None:
+            try:
+                import torchaudio
+            except ModuleNotFoundError as exc:
+                raise RuntimeError(
+                    "torchaudio kurulu degil. `uv sync` sonrasi ortamda `torchaudio` olmali."
+                ) from exc
+            self._torchaudio = torchaudio
+        return self._torchaudio
