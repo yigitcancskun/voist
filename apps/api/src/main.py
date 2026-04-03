@@ -17,10 +17,6 @@ async def lifespan(app: FastAPI):
     app.state.container = container
     await init_db(container.engine)
     await container.settings_cache.load(container.session_factory)
-    try:
-        container.emotion_analyzer.warmup()
-    except Exception:
-        pass
     yield
     await container.engine.dispose()
 

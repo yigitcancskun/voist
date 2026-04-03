@@ -4,7 +4,9 @@ from threading import Lock
 from typing import Any
 
 import numpy as np
-from transformers import AutoFeatureExtractor, AutoModelForAudioClassification
+import torch
+from transformers.modeling_outputs import SequenceClassifierOutput
+from transformers import HubertModel, HubertPreTrainedModel, Wav2Vec2FeatureExtractor
 
 from src.core.config import Settings
 
@@ -90,8 +92,8 @@ class EmotionAnalyzerService:
 
         with self._lock:
             if self._model is None or self._extractor is None:
-                self._extractor = AutoFeatureExtractor.from_pretrained(self.settings.emotion_model_id)
-                self._model = AutoModelForAudioClassification.from_pretrained(self.settings.emotion_model_id)
+                self._extractor = Wav2Vec2FeatureExtractor.from_pretrained(self.settings.emotion_model_id)
+                self._model = HubertForSpeechClassification.from_pretrained(self.settings.emotion_model_id)
                 self._model.to("cpu")
                 self._model.eval()
         return self._extractor, self._model
@@ -117,3 +119,50 @@ class EmotionAnalyzerService:
                 ) from exc
             self._torchaudio = torchaudio
         return self._torchaudio
+
+
+class HubertClassificationHead(torch.nn.Module):
+    def __init__(self, config) -> None:
+        super().__init__()
+        nn = torch.nn
+        self.dropout = nn.Dropout(config.final_dropout)
+        self.dense = nn.Linear(config.hidden_size, config.hidden_size)
+        self.out_proj = nn.Linear(config.hidden_size, config.num_labels)
+
+    def forward(self, features):
+        x = self.dropout(features)
+        x = self.dense(x)
+        x = torch.tanh(x)
+        x = self.dropout(x)
+        return self.out_proj(x)
+
+
+class HubertForSpeechClassification(HubertPreTrainedModel):
+    def __init__(self, config):
+        super().__init__(config)
+        self.hubert = HubertModel(config)
+        self.classifier = HubertClassificationHead(config)
+        self.post_init()
+
+    def forward(self, input_values, attention_mask=None, output_attentions=None, output_hidden_states=None, return_dict=None):
+        outputs = self.hubert(
+            input_values,
+            attention_mask=attention_mask,
+            output_attentions=output_attentions,
+            output_hidden_states=output_hidden_states,
+            return_dict=True if return_dict is None else return_dict,
+        )
+        hidden_states = outputs.last_hidden_state
+        pooled = self._merge(hidden_states, attention_mask)
+        logits = self.classifier(pooled)
+        return SequenceClassifierOutput(logits=logits)
+
+    def _merge(self, hidden_states, attention_mask):
+        torch = __import__("torch")
+        if attention_mask is None:
+            return hidden_states.mean(dim=1)
+        padding_mask = self.hubert._get_feature_vector_attention_mask(hidden_states.shape[1], attention_mask)
+        expanded_mask = padding_mask.unsqueeze(-1).type_as(hidden_states)
+        summed = (hidden_states * expanded_mask).sum(dim=1)
+        counts = expanded_mask.sum(dim=1).clamp(min=1)
+        return summed / counts
