@@ -1,0 +1,46 @@
+export type MetricsStats = {
+  balanced_accuracy: number | null;
+  average_latency_ms: number | null;
+  handoff_rate: number;
+  judge_score_mean: number | null;
+  active_sessions: number;
+};
+
+export type SessionSummary = {
+  id: string;
+  state: string;
+  emotion_score: number;
+  latest_emotion_delta: number;
+  handoff_reason: string | null;
+  started_at: string;
+};
+
+export type Turn = {
+  role: string;
+  content: string;
+  route: string | null;
+  created_at: string;
+};
+
+export type SessionDetail = {
+  session: SessionSummary;
+  turns: Turn[];
+};
+
+export type DpoCandidate = {
+  id: number;
+  session_id: string;
+  prompt: string;
+  chosen: string;
+  rejected: string;
+  metadata: Record<string, unknown>;
+  status: string;
+  created_at: string;
+};
+
+export type SocketEvent = {
+  type: string;
+  session_id: string;
+  payload: Record<string, unknown>;
+};
+

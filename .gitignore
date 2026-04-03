@@ -1,0 +1,14 @@
+.DS_Store
+.env
+.venv
+.pytest_cache
+.mypy_cache
+.ruff_cache
+node_modules
+.next
+dist
+coverage
+pnpm-lock.yaml
+__pycache__
+*.pyc
+
