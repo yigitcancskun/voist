@@ -10,6 +10,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AppSidebar } from "@/components/dashboard/app-sidebar";
 import { ApprovalQueue } from "@/components/dashboard/approval-queue";
 import { KpiStrip } from "@/components/dashboard/kpi-strip";
+import { dashboardPillClassName } from "@/components/dashboard/pill-styles";
 import { SessionInspector } from "@/components/dashboard/session-inspector";
 import { SessionWorkspace } from "@/components/dashboard/session-workspace";
 import type {
@@ -111,13 +112,17 @@ export function DashboardShell({
   }
 
   async function refreshSessionList() {
-    const response = await fetch(`${API_BASE}/api/sessions/live`, { cache: "no-store" });
-    if (!response.ok) {
+    try {
+      const response = await fetch(`${API_BASE}/api/sessions/live`, { cache: "no-store" });
+      if (!response.ok) {
+        return;
+      }
+
+      const nextSessions = (await response.json()) as SessionSummary[];
+      setSessions(nextSessions);
+    } catch {
       return;
     }
-
-    const nextSessions = (await response.json()) as SessionSummary[];
-    setSessions(nextSessions);
   }
 
   async function handleApprove(candidateId: number) {
@@ -157,7 +162,7 @@ export function DashboardShell({
         <div className="relative flex flex-col gap-4">
           <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline" className="h-10 rounded-full px-4 text-base font-semibold">
+              <Badge variant="outline" className={dashboardPillClassName()}>
                 <HugeiconsIcon icon={AiBrainIcon} data-icon="inline-start" strokeWidth={1.8} />
                 voist
               </Badge>

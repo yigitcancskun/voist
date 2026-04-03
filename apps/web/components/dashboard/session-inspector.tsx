@@ -9,6 +9,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
+import { dashboardPillClassName } from "@/components/dashboard/pill-styles";
 import type { MetricsStats, SessionDetail } from "@/lib/types";
 
 type SessionInspectorProps = {
@@ -21,7 +22,7 @@ export function SessionInspector({ detail, metrics }: SessionInspectorProps) {
     <Card className="border border-border/60 bg-card/80 shadow-sm backdrop-blur">
       <CardHeader className="gap-3">
         <div className="flex items-center gap-2">
-          <Badge variant="outline" className="h-10 rounded-full px-4 text-base font-semibold">
+          <Badge variant="outline" className={dashboardPillClassName()}>
             <HugeiconsIcon icon={AiSecurity02Icon} data-icon="inline-start" strokeWidth={1.8} />
             Decision context
           </Badge>

@@ -6,6 +6,7 @@ from src.core.config import Settings
 from src.models.call import CallSession
 from src.schemas.session import OutboundEvent
 from src.services.handoff import HandoffService
+from src.services.runtime_settings import HandoffSettingsSnapshot, RuntimeSettingsCache
 from src.services.session_orchestrator import SessionOrchestrator
 from src.services.tts import TTSSimulator
 
@@ -24,13 +25,19 @@ class FakeLLMService:
 
 @pytest.mark.asyncio
 async def test_orchestrator_emits_prefix_and_main_tokens():
+    cache = RuntimeSettingsCache(Settings())
+    cache.set_handoff(HandoffSettingsSnapshot(
+        stt_confidence_weight=0.3,
+        emotion_delta_threshold=999,
+        max_sequential_errors=99,
+    ))
     orchestrator = SessionOrchestrator(
         llm_service=FakeLLMService(),
         retrieval_service=FakeRetrievalService(),
         tts_service=TTSSimulator(),
-        handoff_service=HandoffService(Settings(handoff_base_threshold=999)),
+        handoff_service=HandoffService(cache),
     )
-    session = CallSession()
+    session = CallSession(id="test-session", latest_emotion_delta=0, consecutive_system_errors=0, low_confidence_stt_count=0)
     events: list[OutboundEvent] = []
 
     async def publish(event: OutboundEvent) -> None:

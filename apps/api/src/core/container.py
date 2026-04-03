@@ -11,6 +11,7 @@ from src.services.judge import JudgeService
 from src.services.llm import LLMService
 from src.services.metrics import MetricsService
 from src.services.retrieval import RetrievalService
+from src.services.runtime_settings import RuntimeSettingsCache
 from src.services.session_orchestrator import SessionOrchestrator
 from src.services.stt import PassthroughSTTAdapter
 from src.services.tts import TTSSimulator
@@ -26,6 +27,7 @@ class ServiceContainer:
     tts_service: TTSSimulator
     llm_service: LLMService
     retrieval_service: RetrievalService
+    settings_cache: RuntimeSettingsCache
     handoff_service: HandoffService
     metrics_service: MetricsService
     judge_service: JudgeService
@@ -41,7 +43,8 @@ def build_container(settings: Settings) -> ServiceContainer:
     tts_service = TTSSimulator()
     llm_service = LLMService(settings)
     retrieval_service = RetrievalService(settings)
-    handoff_service = HandoffService(settings)
+    settings_cache = RuntimeSettingsCache(settings)
+    handoff_service = HandoffService(settings_cache)
     metrics_service = MetricsService(settings)
     judge_service = JudgeService(llm_service, metrics_service)
     dpo_builder = DPOBuilderService()
@@ -55,6 +58,7 @@ def build_container(settings: Settings) -> ServiceContainer:
         tts_service=tts_service,
         llm_service=llm_service,
         retrieval_service=retrieval_service,
+        settings_cache=settings_cache,
         handoff_service=handoff_service,
         metrics_service=metrics_service,
         judge_service=judge_service,

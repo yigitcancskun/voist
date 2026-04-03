@@ -20,6 +20,10 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
+import {
+  dashboardPillClassName,
+  dashboardStatusPillClassName,
+} from "@/components/dashboard/pill-styles";
 import type { SessionSummary } from "@/lib/types";
 
 type AppSidebarProps = {
@@ -46,18 +50,14 @@ export function AppSidebar({
           <div className="flex items-center justify-between">
             <Badge
               variant="outline"
-              className="h-10 rounded-full border-sidebar-border bg-transparent px-4 text-base font-semibold"
+              className={dashboardPillClassName("border-sidebar-border bg-transparent")}
             >
               <HugeiconsIcon icon={AiVoiceIcon} data-icon="inline-start" strokeWidth={1.8} />
               voist
             </Badge>
             <Badge
               variant={connectionState === "LIVE" ? "default" : "outline"}
-              className={
-                connectionState === "LIVE"
-                  ? "h-10 rounded-full border-emerald-200 bg-emerald-50 px-4 text-base font-semibold text-emerald-700 hover:bg-emerald-50"
-                  : "h-10 rounded-full border-red-200 bg-red-50 px-4 text-base font-semibold text-red-700 hover:bg-red-50"
-              }
+              className={dashboardStatusPillClassName(connectionState)}
             >
               <HugeiconsIcon icon={Activity02Icon} data-icon="inline-start" strokeWidth={1.8} />
               {connectionState === "LIVE" ? "Live" : "Offline"}

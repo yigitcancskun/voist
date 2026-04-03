@@ -1,3 +1,5 @@
+import logging
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.call import CallSession
@@ -6,6 +8,8 @@ from src.models.enums import SessionState
 from src.models.enums import TurnRole
 from src.services.llm import LLMService
 from src.services.metrics import MetricsService
+
+logger = logging.getLogger(__name__)
 
 
 class JudgeService:
@@ -23,6 +27,7 @@ class JudgeService:
             return None
 
         score, rationale = await self.llm_service.score_transcript(user_turn.content, assistant_turn.content)
+        logger.info("judge.score call_id=%s score=%s", session.id, score)
         truth = [1 if score >= 7 else 0, 1 if session.latest_emotion_delta >= 0 else 0]
         pred = [1 if score >= 6 else 0, 1 if session.state != SessionState.HANDOFF_TRIGGERED else 0]
         summary = self.metrics_service.evaluate_judge_variance(truth, pred)

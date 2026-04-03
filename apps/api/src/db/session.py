@@ -9,12 +9,12 @@ from sqlalchemy.ext.asyncio import (
 
 from src.core.config import Settings
 from src.db.base import Base
+from src import models  # noqa: F401
 
 
 def create_engine(settings: Settings) -> AsyncEngine:
     database_url = settings.resolved_database_url
-    connect_args = {"check_same_thread": False} if database_url.startswith("sqlite") else {}
-    return create_async_engine(database_url, echo=False, future=True, connect_args=connect_args)
+    return create_async_engine(database_url, echo=False, future=True)
 
 
 def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
@@ -31,4 +31,3 @@ async def get_db_session(
 ) -> AsyncGenerator[AsyncSession, None]:
     async with session_factory() as session:
         yield session
-

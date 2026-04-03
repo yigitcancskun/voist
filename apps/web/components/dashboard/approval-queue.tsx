@@ -20,6 +20,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { dashboardPillClassName } from "@/components/dashboard/pill-styles";
 import type { DpoCandidate } from "@/lib/types";
 
 type ApprovalQueueProps = {
@@ -33,12 +34,12 @@ export function ApprovalQueue({ candidates, onApprove }: ApprovalQueueProps) {
       <CardHeader className="gap-3">
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <Badge variant="outline" className="h-10 rounded-full px-4 text-base font-semibold">
+            <Badge variant="outline" className={dashboardPillClassName()}>
               <HugeiconsIcon icon={AiFileIcon} data-icon="inline-start" strokeWidth={1.8} />
               DPO approval queue
             </Badge>
           </div>
-          <Badge variant={candidates.length ? "default" : "outline"} className="h-10 rounded-full px-4 text-base font-semibold">
+          <Badge variant={candidates.length ? "default" : "outline"} className={dashboardPillClassName()}>
             {candidates.length} pending
           </Badge>
         </div>

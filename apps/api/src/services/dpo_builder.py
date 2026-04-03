@@ -1,4 +1,5 @@
 import json
+import logging
 from collections.abc import AsyncIterator
 from datetime import datetime
 
@@ -9,6 +10,8 @@ from sqlalchemy.orm import selectinload
 from src.models.call import CallSession
 from src.models.dataset import DpoCandidate
 from src.models.enums import DpoStatus, SessionState, TurnRole
+
+logger = logging.getLogger(__name__)
 
 
 class DPOBuilderService:
@@ -43,6 +46,7 @@ class DPOBuilderService:
         )
         db.add(candidate)
         await db.flush()
+        logger.info("dpo.candidate.created call_id=%s candidate_id=%s", session.id, candidate.id)
         return candidate
 
     async def list_pending(self, db: AsyncSession) -> list[DpoCandidate]:

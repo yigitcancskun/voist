@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from collections.abc import Awaitable, Callable
 
@@ -13,6 +14,7 @@ from src.services.retrieval import RetrievalService
 from src.services.tts import TTSSimulator
 
 EventPublisher = Callable[[OutboundEvent], Awaitable[None]]
+logger = logging.getLogger(__name__)
 
 
 class SessionOrchestrator:
@@ -45,20 +47,21 @@ class SessionOrchestrator:
             await db.flush()
             return
 
+        logger.info("relay.start call_id=%s", session.id)
         prefix_task = asyncio.create_task(self._run_prefix_route(db, session, transcript, publish))
         main_task = asyncio.create_task(self._run_main_route(db, session, transcript, publish))
 
         try:
             await asyncio.gather(prefix_task, main_task)
         except TimeoutError:
-            session.consecutive_system_errors += 1
+            session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
             decision = self.handoff_service.evaluate(session, stt_confidence)
             if decision.triggered:
                 if not main_task.done():
                     main_task.cancel()
                 await self._trigger_handoff(db, session, decision.reason or "LLM timeout", publish)
         except Exception as exc:
-            session.consecutive_system_errors += 1
+            session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
             session.system_events.append(
                 SystemEvent(
                     event_type=EventType.ERROR,
@@ -85,6 +88,7 @@ class SessionOrchestrator:
         utterance = await self.tts_service.synthesize(phrase, route="prefix")
         latency_ms = (time.perf_counter() - started) * 1000
         session.avg_prefix_latency_ms = latency_ms
+        logger.info("relay.prefix_done call_id=%s latency_ms=%.2f", session.id, latency_ms)
         session.turns.append(CallTurn(role=TurnRole.PREFIX, content=utterance.text, route="prefix"))
         session.system_events.append(
             SystemEvent(
@@ -125,6 +129,7 @@ class SessionOrchestrator:
         utterance = await self.tts_service.synthesize(response_text, route="main")
         total_latency_ms = (time.perf_counter() - started) * 1000
         session.total_latency_ms = total_latency_ms
+        logger.info("relay.main_done call_id=%s total_latency_ms=%.2f", session.id, total_latency_ms)
         session.turns.append(CallTurn(role=TurnRole.ASSISTANT, content=utterance.text, route="main"))
         session.system_events.append(
             SystemEvent(
@@ -164,4 +169,3 @@ class SessionOrchestrator:
         if "kart" in text:
             return "Kart islemini kontrol ediyorum."
         return "Talebinizi kontrol ediyorum."
-

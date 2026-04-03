@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
-from src.core.config import Settings
 from src.models.call import CallSession
+from src.services.runtime_settings import RuntimeSettingsCache
 
 
 @dataclass(slots=True)
@@ -12,27 +12,33 @@ class HandoffDecision:
 
 
 class HandoffService:
-    def __init__(self, settings: Settings) -> None:
-        self.settings = settings
+    def __init__(self, settings_cache: RuntimeSettingsCache) -> None:
+        self.settings_cache = settings_cache
 
     def evaluate(self, session: CallSession, stt_confidence: float | None) -> HandoffDecision:
-        anger_component = max(0, -session.latest_emotion_delta) * self.settings.handoff_anger_weight / 10
-        error_component = session.consecutive_system_errors * self.settings.handoff_error_weight
+        config = self.settings_cache.get_handoff()
+        latest_emotion_delta = session.latest_emotion_delta or 0
+        consecutive_system_errors = session.consecutive_system_errors or 0
+        low_confidence_stt_count = session.low_confidence_stt_count or 0
+        negative_emotion = max(0, -latest_emotion_delta)
         low_confidence_component = 0.0
         reasons: list[str] = []
 
-        if stt_confidence is not None and stt_confidence < self.settings.handoff_stt_confidence_floor:
-            session.low_confidence_stt_count += 1
-            low_confidence_component = (self.settings.handoff_stt_confidence_floor - stt_confidence) * 100
-            reasons.append("Dusuk STT guveni")
+        if stt_confidence is not None and stt_confidence < 1.0:
+            session.low_confidence_stt_count = low_confidence_stt_count + 1
+            low_confidence_component = (1.0 - stt_confidence) * 100 * config.stt_confidence_weight
+            if low_confidence_component:
+                reasons.append("Dusuk STT guveni")
 
-        if anger_component:
+        if negative_emotion:
             reasons.append("Negatif duygu trendi")
-        if error_component:
+        if consecutive_system_errors >= config.max_sequential_errors:
             reasons.append("Ardisik sistem hatalari")
 
-        risk_score = anger_component + error_component + low_confidence_component
-        if risk_score >= self.settings.handoff_base_threshold:
+        risk_score = negative_emotion + low_confidence_component
+        if consecutive_system_errors >= config.max_sequential_errors:
+            risk_score = max(risk_score, float(config.emotion_delta_threshold))
+
+        if risk_score >= config.emotion_delta_threshold:
             return HandoffDecision(True, risk_score, ", ".join(reasons) or "Dinamik esik asildi")
         return HandoffDecision(False, risk_score)
-

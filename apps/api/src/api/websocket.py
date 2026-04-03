@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -10,15 +11,16 @@ from src.core.container import ServiceContainer
 from src.models.call import CallSession, EmotionSample
 from src.models.enums import EventType, SessionState
 from src.schemas.session import (
-    AudioChunkPayload,
+    AudioChunkEvent,
     OutboundEvent,
-    SessionEndPayload,
-    SessionStartPayload,
-    TranscriptFinalPayload,
-    TranscriptPartialPayload,
+    SessionEndEvent,
+    SessionStartEvent,
+    TranscriptFinalEvent,
+    TranscriptPartialEvent,
 )
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 @router.websocket("/ws/live-session")
@@ -34,14 +36,15 @@ async def live_session_socket(websocket: WebSocket) -> None:
         try:
             while True:
                 message = await websocket.receive_json()
-                message_type = message.get("type")
+                message_type = message.get("event")
 
                 if message_type == "session.start":
-                    payload = SessionStartPayload.model_validate(message)
-                    session = CallSession(id=payload.session_id) if payload.session_id else CallSession()
+                    payload = SessionStartEvent.model_validate(message)
+                    session = CallSession(id=payload.metadata.call_id)
                     db.add(session)
                     await db.flush()
                     active_session_id = session.id
+                    logger.info("session.start call_id=%s", session.id)
                     await publish(
                         OutboundEvent(
                             type="session.state",
@@ -52,15 +55,15 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     await db.commit()
 
                 elif message_type == "audio.chunk" and active_session_id:
-                    payload = AudioChunkPayload.model_validate(message)
+                    payload = AudioChunkEvent.model_validate(message)
                     session = await db.get(CallSession, active_session_id)
                     if not session:
                         continue
-                    audio_bytes = base64.b64decode(payload.audio_b64)
+                    audio_bytes = base64.b64decode(payload.payload.data)
                     analysis = container.emotion_analyzer.analyze_audio_bytes(
                         audio_bytes=audio_bytes,
                         session_score=session.emotion_score,
-                        sample_rate=payload.sample_rate,
+                        sample_rate=16000,
                     )
                     session.emotion_score = analysis.updated_session_score
                     session.latest_emotion_delta = analysis.emotion_delta
@@ -87,21 +90,22 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     await db.commit()
 
                 elif message_type == "transcript.partial" and active_session_id:
-                    payload = TranscriptPartialPayload.model_validate(message)
+                    payload = TranscriptPartialEvent.model_validate(message)
                     await publish(
                         OutboundEvent(
                             type="transcript.partial",
                             session_id=active_session_id,
-                            payload={"content": payload.content, "confidence": payload.confidence},
+                            payload={"content": payload.payload.text},
                         )
                     )
 
                 elif message_type == "transcript.final" and active_session_id:
-                    payload = TranscriptFinalPayload.model_validate(message)
+                    payload = TranscriptFinalEvent.model_validate(message)
                     session = await db.get(CallSession, active_session_id)
                     if not session:
                         continue
-                    segment = await container.stt_adapter.validate_segment(payload.content, payload.confidence)
+                    segment = await container.stt_adapter.validate_segment(payload.payload.text, None)
+                    logger.info("transcript.final call_id=%s text=%s", session.id, segment.text)
                     await container.orchestrator.handle_transcript_final(
                         db=db,
                         session=session,
@@ -119,7 +123,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     await db.commit()
 
                 elif message_type == "session.end" and active_session_id:
-                    SessionEndPayload.model_validate(message)
+                    SessionEndEvent.model_validate(message)
                     session = await db.scalar(
                         select(CallSession).where(CallSession.id == active_session_id)
                     )
@@ -154,7 +158,9 @@ async def _run_post_call_pipeline(container: ServiceContainer, session_id: str) 
         )
         if not session:
             return
+        logger.info("post_call_pipeline.start call_id=%s", session.id)
         evaluation = await container.judge_service.evaluate_session(db, session)
         if evaluation:
             await container.dpo_builder.create_candidate(db, session, evaluation.score)
+        logger.info("post_call_pipeline.done call_id=%s judge_written=%s dpo_written=%s", session.id, evaluation is not None, session.dpo_candidate is not None)
         await db.commit()

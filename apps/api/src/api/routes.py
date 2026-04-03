@@ -14,6 +14,7 @@ from src.models.enums import SessionState
 from src.schemas.dataset import DpoApproveResponse, DpoCandidateRead, ExportParams
 from src.schemas.metrics import MetricsStatsResponse
 from src.schemas.session import SessionDetail, SessionSummary
+from src.schemas.settings import HandoffSettingsPatch, HandoffSettingsRead
 
 router = APIRouter(prefix="/api")
 
@@ -91,3 +92,13 @@ async def export_dataset(
 
     return StreamingResponse(stream(), media_type="application/jsonl")
 
+
+@router.patch("/settings/handoff", response_model=HandoffSettingsRead)
+async def patch_handoff_settings(
+    payload: HandoffSettingsPatch,
+    db: AsyncSession = Depends(get_db),
+    container: ServiceContainer = Depends(get_container),
+) -> HandoffSettingsRead:
+    snapshot = await container.settings_cache.update_handoff(db, payload)
+    await db.commit()
+    return HandoffSettingsRead(**snapshot.__dict__)

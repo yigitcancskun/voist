@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -31,35 +31,43 @@ class SessionDetail(BaseModel):
     turns: list[TurnRead]
 
 
-class SessionStartPayload(BaseModel):
-    type: Literal["session.start"]
-    session_id: str | None = None
+class SessionStartMetadata(BaseModel):
+    call_id: str
 
 
-class AudioChunkPayload(BaseModel):
-    type: Literal["audio.chunk"]
-    audio_b64: str
-    sample_rate: int | None = None
+class SessionStartEvent(BaseModel):
+    event: Literal["session.start"]
+    metadata: SessionStartMetadata
 
 
-class TranscriptPartialPayload(BaseModel):
-    type: Literal["transcript.partial"]
-    content: str
-    confidence: float | None = None
+class AudioChunkBody(BaseModel):
+    data: str
 
 
-class TranscriptFinalPayload(BaseModel):
-    type: Literal["transcript.final"]
-    content: str
-    confidence: float | None = None
+class AudioChunkEvent(BaseModel):
+    event: Literal["audio.chunk"]
+    payload: AudioChunkBody
 
 
-class SessionEndPayload(BaseModel):
-    type: Literal["session.end"]
+class TranscriptBody(BaseModel):
+    text: str
+
+
+class TranscriptPartialEvent(BaseModel):
+    event: Literal["transcript.partial"]
+    payload: TranscriptBody
+
+
+class TranscriptFinalEvent(BaseModel):
+    event: Literal["transcript.final"]
+    payload: TranscriptBody
+
+
+class SessionEndEvent(BaseModel):
+    event: Literal["session.end"]
 
 
 class OutboundEvent(BaseModel):
     type: str
     session_id: str
-    payload: dict = Field(default_factory=dict)
-
+    payload: dict[str, Any] = Field(default_factory=dict)

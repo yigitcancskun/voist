@@ -22,6 +22,10 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
+import {
+  dashboardPillClassName,
+  dashboardStatusPillClassName,
+} from "@/components/dashboard/pill-styles";
 import type { SessionDetail } from "@/lib/types";
 
 type SessionWorkspaceProps = {
@@ -55,13 +59,13 @@ export function SessionWorkspace({
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div className="space-y-2">
             <div className="flex items-center gap-2">
-              <Badge variant="outline" className="h-10 rounded-full px-4 text-base font-semibold">
+              <Badge variant="outline" className={dashboardPillClassName()}>
                 <HugeiconsIcon icon={AiChat02Icon} data-icon="inline-start" strokeWidth={1.8} />
                 Session workspace
               </Badge>
               <Badge
                 variant={connectionState === "LIVE" ? "default" : "outline"}
-                className="h-10 rounded-full px-4 text-base font-semibold"
+                className={dashboardStatusPillClassName(connectionState)}
               >
                 <HugeiconsIcon icon={AiVoiceIcon} data-icon="inline-start" strokeWidth={1.8} />
                 {connectionState}
