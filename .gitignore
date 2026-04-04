@@ -12,3 +12,4 @@ pnpm-lock.yaml
 __pycache__
 *.pyc
 progress.md
+data/audio/

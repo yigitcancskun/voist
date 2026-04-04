@@ -31,6 +31,10 @@ export async function getLiveSessions(): Promise<SessionSummary[]> {
   return fetchJson<SessionSummary[]>("/api/sessions/live");
 }
 
+export async function getRecentSessions(): Promise<SessionSummary[]> {
+  return fetchJson<SessionSummary[]>("/api/sessions?limit=25");
+}
+
 export async function getSessionDetail(sessionId: string): Promise<SessionDetail | null> {
   try {
     return await fetchJson<SessionDetail>(`/api/sessions/${sessionId}`);

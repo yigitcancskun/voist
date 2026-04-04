@@ -54,12 +54,12 @@ class LLMService:
                     "content": (
                         "Bir Voice AI kalite hakemisin. Cevabı 1-10 arası puanla. "
                         "Türkçe yazarken doğru karakterleri kullan. "
-                        "JSON ciktisi ver: {\"score\": int, \"rationale\": str}"
+                        'JSON çıktısı ver: {"score": int, "rationale": str}'
                     ),
                 },
                 {
                     "role": "user",
-                    "content": f"Kullanici: {transcript}\nAjan: {assistant_response}",
+                    "content": f"Kullanıcı: {transcript}\nAjan: {assistant_response}",
                 },
             ],
             timeout=20.0,
@@ -80,6 +80,7 @@ class LLMService:
             return (
                 f"{self.settings.agent_bank_name} için çalışan Türkçe bir bankacılık çağrı merkezi asistanı gibi davran. "
                 "Kart çalınması, şüpheli işlem, hesap erişimi, transfer sorunu ve güvenlik çağrılarında önce riski azalt, sonra en az gerekli doğrulamayı iste. "
+                "Cevaplarını her zaman Türkçe ver. İngilizce cevap verme. "
                 "Kısa, net, sakin, güven veren ve aksiyon odaklı cevap ver. "
                 "Müşteri panikliyse ilk cümlede kontrolün sende olduğunu hissettir. "
                 "Tamamlanmamış işlemleri olmuş gibi söyleme; başlatıldı, kontrol ediliyor, doğrulama gerekiyor gibi doğru durum dili kullan. "
@@ -88,6 +89,7 @@ class LLMService:
             )
         return (
             "Türkçe konuşan bir çağrı merkezi asistanı gibi davran. "
+            "Cevaplarını Türkçe ver. "
             "Kısa, net, empatik ve aksiyon odaklı cevap ver. "
             "Her zaman doğru Türkçe karakterler kullan: ç, ğ, ı, İ, ö, ş, ü. "
             "ASCII Türkçe yazımı kullanma. "

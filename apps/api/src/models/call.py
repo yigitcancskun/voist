@@ -41,6 +41,10 @@ class CallSession(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
+    audio_assets: Mapped[list["AudioAsset"]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
 
 
 class CallTurn(Base):
@@ -53,6 +57,10 @@ class CallTurn(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     session: Mapped["CallSession"] = relationship(back_populates="turns")
+    audio_assets: Mapped[list["AudioAsset"]] = relationship(
+        back_populates="turn",
+        cascade="all, delete-orphan",
+    )
 
 
 class EmotionSample(Base):

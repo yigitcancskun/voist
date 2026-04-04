@@ -26,9 +26,27 @@ class TurnRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class AudioAssetRead(BaseModel):
+    id: int
+    turn_id: int | None = None
+    kind: str
+    storage_backend: str
+    file_path: str
+    mime_type: str
+    audio_format: str
+    sample_rate: int | None = None
+    duration_ms: int | None = None
+    size_bytes: int
+    sha256: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class SessionDetail(BaseModel):
     session: SessionSummary
     turns: list[TurnRead]
+    audio_assets: list[AudioAssetRead] = []
 
 
 class SessionStartMetadata(BaseModel):

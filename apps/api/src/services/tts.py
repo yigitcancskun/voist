@@ -1,8 +1,11 @@
 from dataclasses import dataclass
+import logging
 
 import httpx
 
 from src.core.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -32,30 +35,31 @@ class ProviderTTSService:
         if not self.settings.provider_api_key:
             return SynthesizedUtterance(text=text, route=route, provider="simulator")
 
-        model_id = (
-            self.settings.provider_tts_model_id
-            if route == "prefix"
-            else self.settings.provider_tts_avaz2_model_id or self.settings.provider_tts_model_id
-        )
-        params: dict[str, object] = {"speaker_id": self.settings.provider_tts_speaker_id}
-        if route != "prefix":
-            params["diffusion_steps"] = self.settings.provider_tts_diffusion_steps
-            params["embedding_scale"] = self.settings.provider_tts_embedding_scale
+        model_id = self.settings.provider_tts_avaz2_model_id or self.settings.provider_tts_model_id
+        params: dict[str, object] = {
+            "speaker_id": self.settings.provider_tts_speaker_id,
+            "diffusion_steps": self.settings.provider_tts_diffusion_steps,
+            "embedding_scale": self.settings.provider_tts_embedding_scale,
+        }
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self.settings.provider_tts_url,
-                headers={
-                    "Content-Type": "application/json",
-                    "X-API-Key": self.settings.provider_api_key,
-                },
-                json={
-                    "model_id": model_id,
-                    "text": text,
-                    "params": params,
-                },
-            )
-            response.raise_for_status()
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    self.settings.provider_tts_url,
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-API-Key": self.settings.provider_api_key,
+                    },
+                    json={
+                        "model_id": model_id,
+                        "text": text,
+                        "params": params,
+                    },
+                )
+                response.raise_for_status()
+        except Exception as exc:
+            logger.exception("tts.synthesize_failed route=%s model_id=%s", route, model_id, exc_info=exc)
+            return SynthesizedUtterance(text=text, route=route, provider="simulator")
 
         return SynthesizedUtterance(
             text=text,

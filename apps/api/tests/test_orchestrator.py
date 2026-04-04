@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, UTC
 
 import pytest
 
@@ -23,6 +24,16 @@ class FakeLLMService:
             yield token
 
 
+class FakeAudioStorage:
+    async def persist_wav(self, *args, **kwargs):
+        return None
+
+
+class FakeVectorStore:
+    async def index_turn(self, *args, **kwargs):
+        return None
+
+
 @pytest.mark.asyncio
 async def test_orchestrator_emits_prefix_and_main_tokens():
     cache = RuntimeSettingsCache(Settings())
@@ -36,6 +47,8 @@ async def test_orchestrator_emits_prefix_and_main_tokens():
         retrieval_service=FakeRetrievalService(),
         tts_service=TTSSimulator(),
         handoff_service=HandoffService(cache),
+        audio_storage=FakeAudioStorage(),
+        vector_store=FakeVectorStore(),
     )
     session = CallSession(id="test-session", latest_emotion_delta=0, consecutive_system_errors=0, low_confidence_stt_count=0)
     events: list[OutboundEvent] = []
@@ -44,10 +57,21 @@ async def test_orchestrator_emits_prefix_and_main_tokens():
         events.append(event)
 
     class FakeAsyncSession:
+        def __init__(self):
+            self.values = []
+            self.next_id = 1
+
         def add(self, value):
+            self.values.append(value)
             return None
 
         async def flush(self):
+            for value in self.values:
+                if getattr(value, "id", None) is None:
+                    value.id = self.next_id
+                    self.next_id += 1
+                if getattr(value, "created_at", None) is None:
+                    value.created_at = datetime.now(UTC)
             return None
 
     await orchestrator.handle_transcript_final(

@@ -1,6 +1,9 @@
 import asyncio
 import base64
+import io
 import logging
+import time
+import wave
 from datetime import datetime
 from weakref import WeakSet
 
@@ -19,11 +22,19 @@ from src.schemas.session import (
     TranscriptFinalEvent,
     TranscriptPartialEvent,
 )
+from src.services.session_orchestrator import build_risk_payload
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 active_sockets: WeakSet[WebSocket] = WeakSet()
 audio_buffers: dict[str, bytearray] = {}
+partial_transcript_text: dict[str, str] = {}
+partial_transcript_bytes: dict[str, int] = {}
+partial_transcript_at: dict[str, float] = {}
+
+PARTIAL_STT_MIN_INTERVAL_S = 1.0
+PARTIAL_STT_MIN_BUFFER_BYTES = 16000 * 2
+PARTIAL_STT_MIN_NEW_BYTES = 16000 * 2
 
 
 @router.websocket("/ws/live-session")
@@ -58,6 +69,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         await db.flush()
                     active_session_id = session.id
                     audio_buffers[session.id] = bytearray()
+                    partial_transcript_text[session.id] = ""
+                    partial_transcript_bytes[session.id] = 0
+                    partial_transcript_at[session.id] = 0.0
                     logger.info("session.start call_id=%s", session.id)
                     await publish(
                         OutboundEvent(
@@ -104,13 +118,39 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         )
                     )
                     decision = container.handoff_service.evaluate(session, stt_confidence=None)
+                    await publish(
+                        OutboundEvent(
+                            type="risk.update",
+                            session_id=session.id,
+                            payload=build_risk_payload(decision),
+                        )
+                    )
+                    partial_text = await _maybe_emit_partial_transcript(
+                        container=container,
+                        session_id=session.id,
+                        publish=publish,
+                    )
+                    if partial_text:
+                        decision = container.handoff_service.evaluate(
+                            session,
+                            stt_confidence=None,
+                            transcript=partial_text,
+                        )
+                        await publish(
+                            OutboundEvent(
+                                type="risk.update",
+                                session_id=session.id,
+                                payload=build_risk_payload(decision),
+                            )
+                        )
                     if decision.triggered:
                         container.orchestrator.cancel_main_route(session.id)
                         await container.orchestrator._trigger_handoff(
                             db,
                             session,
-                            decision.reason or "Risk skoru esigi asildi",
+                            decision.reason or "Risk threshold crossed",
                             publish,
+                            decision,
                         )
                         await publish(
                             OutboundEvent(
@@ -136,18 +176,41 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     session = await db.get(CallSession, active_session_id)
                     if not session:
                         continue
+                    user_wav_bytes: bytes | None = None
                     final_text = payload.payload.text.strip()
                     if not final_text and active_session_id in audio_buffers:
-                        transcribed = await container.stt_adapter.transcribe_audio(bytes(audio_buffers[active_session_id]))
+                        user_wav_bytes = _pcm16_to_wav_bytes(bytes(audio_buffers[active_session_id]))
+                        transcribed = await container.stt_adapter.transcribe_audio(user_wav_bytes)
                         final_text = transcribed.text
+                    if not final_text:
+                        final_text = partial_transcript_text.get(active_session_id, "").strip()
+                    elif active_session_id in audio_buffers and audio_buffers[active_session_id]:
+                        user_wav_bytes = _pcm16_to_wav_bytes(bytes(audio_buffers[active_session_id]))
                     segment = await container.stt_adapter.validate_segment(final_text, None)
+                    if not segment.text:
+                        segment = segment.model_copy(
+                            update={"text": partial_transcript_text.get(active_session_id, "").strip()}
+                        )
+                    if not segment.text:
+                        audio_buffers[session.id] = bytearray()
+                        partial_transcript_text[session.id] = ""
+                        partial_transcript_bytes[session.id] = 0
+                        partial_transcript_at[session.id] = 0.0
+                        continue
                     logger.info("transcript.final call_id=%s text=%s", session.id, segment.text)
-                    await container.orchestrator.handle_transcript_final(
+                    user_turn = await container.orchestrator.handle_transcript_final(
                         db=db,
                         session=session,
                         transcript=segment.text,
                         stt_confidence=segment.confidence,
                         publish=publish,
+                    )
+                    await container.audio_storage.persist_wav(
+                        db,
+                        session.id,
+                        "user_input",
+                        user_wav_bytes,
+                        turn_id=user_turn.id,
                     )
                     await publish(
                         OutboundEvent(
@@ -156,6 +219,10 @@ async def live_session_socket(websocket: WebSocket) -> None:
                             payload={"state": session.state},
                         )
                     )
+                    audio_buffers[session.id] = bytearray()
+                    partial_transcript_text[session.id] = ""
+                    partial_transcript_bytes[session.id] = 0
+                    partial_transcript_at[session.id] = 0.0
                     await db.commit()
 
                 elif message_type == "session.end" and active_session_id:
@@ -176,17 +243,36 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         )
                     )
                     audio_buffers.pop(session.id, None)
+                    partial_transcript_text.pop(session.id, None)
+                    partial_transcript_bytes.pop(session.id, None)
+                    partial_transcript_at.pop(session.id, None)
                     asyncio.create_task(_run_post_call_pipeline(container, session.id))
 
         except WebSocketDisconnect:
             active_sockets.discard(websocket)
             if active_session_id:
                 audio_buffers.pop(active_session_id, None)
+                partial_transcript_text.pop(active_session_id, None)
+                partial_transcript_bytes.pop(active_session_id, None)
+                partial_transcript_at.pop(active_session_id, None)
             return
+        except RuntimeError as exc:
+            if "WebSocket is not connected" in str(exc):
+                active_sockets.discard(websocket)
+                if active_session_id:
+                    audio_buffers.pop(active_session_id, None)
+                    partial_transcript_text.pop(active_session_id, None)
+                    partial_transcript_bytes.pop(active_session_id, None)
+                    partial_transcript_at.pop(active_session_id, None)
+                return
+            raise
         except Exception:
             active_sockets.discard(websocket)
             if active_session_id:
                 audio_buffers.pop(active_session_id, None)
+                partial_transcript_text.pop(active_session_id, None)
+                partial_transcript_bytes.pop(active_session_id, None)
+                partial_transcript_at.pop(active_session_id, None)
             raise
 
 
@@ -209,3 +295,50 @@ async def _run_post_call_pipeline(container: ServiceContainer, session_id: str) 
             await container.dpo_builder.create_candidate(db, session, evaluation.score)
         logger.info("post_call_pipeline.done call_id=%s judge_written=%s dpo_written=%s", session.id, evaluation is not None, session.dpo_candidate is not None)
         await db.commit()
+
+
+async def _maybe_emit_partial_transcript(
+    container: ServiceContainer,
+    session_id: str,
+    publish,
+) -> str:
+    buffer = audio_buffers.get(session_id)
+    if not buffer:
+        return ""
+
+    now = time.monotonic()
+    current_size = len(buffer)
+    previous_size = partial_transcript_bytes.get(session_id, 0)
+    if current_size < PARTIAL_STT_MIN_BUFFER_BYTES:
+        return ""
+    if (now - partial_transcript_at.get(session_id, 0.0)) < PARTIAL_STT_MIN_INTERVAL_S:
+        return ""
+    if (current_size - previous_size) < PARTIAL_STT_MIN_NEW_BYTES:
+        return ""
+
+    partial_transcript_at[session_id] = now
+    partial_transcript_bytes[session_id] = current_size
+    segment = await container.stt_adapter.transcribe_audio(_pcm16_to_wav_bytes(bytes(buffer)))
+    text = segment.text.strip()
+    if not text or text == partial_transcript_text.get(session_id, ""):
+        return ""
+
+    partial_transcript_text[session_id] = text
+    await publish(
+        OutboundEvent(
+            type="transcript.partial",
+            session_id=session_id,
+            payload={"text": text},
+        )
+    )
+    return text
+
+
+def _pcm16_to_wav_bytes(audio_bytes: bytes, sample_rate: int = 16000) -> bytes:
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(audio_bytes)
+    return wav_buffer.getvalue()

@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.call import CallSession
 from src.models.evaluation import JudgeEvaluation
-from src.models.enums import TurnRole
+from src.models.enums import SessionState, TurnRole
 from src.services.llm import LLMService
 from src.services.metrics import MetricsService
 
@@ -16,7 +16,7 @@ class JudgeService:
         self.metrics_service = metrics_service
 
     async def evaluate_session(self, db: AsyncSession, session: CallSession) -> JudgeEvaluation | None:
-        user_turn = next((turn for turn in session.turns if turn.role == "USER"), None)
+        user_turn = next((turn for turn in session.turns if turn.role == TurnRole.USER), None)
         assistant_turn = next(
             (turn for turn in reversed(session.turns) if turn.role in {TurnRole.ASSISTANT, TurnRole.HANDOFF}),
             None,

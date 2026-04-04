@@ -25,6 +25,8 @@ export type Turn = {
 export type LiveWorkspaceTurn = Turn & {
   id: string;
   status?: "partial" | "streaming" | "final";
+  latency_ms?: number | null;
+  phase_label?: string | null;
 };
 
 export type SessionDetail = {
@@ -65,4 +67,14 @@ export type SocketEvent = {
   type: string;
   session_id: string;
   payload: Record<string, unknown>;
+};
+
+export type RiskBreakdown = {
+  risk_score: number;
+  emotion_risk: number;
+  stt_risk: number;
+  error_risk: number;
+  intent_severity: number;
+  triggered: boolean;
+  reason: string;
 };

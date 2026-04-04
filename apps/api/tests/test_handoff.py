@@ -18,7 +18,7 @@ def test_handoff_triggers_when_weighted_risk_crosses_threshold():
 
     assert decision.triggered is True
     assert decision.risk_score >= 75
-    assert "Kritik fraud niyeti" in decision.reason
+    assert "Critical fraud intent" in decision.reason
 
 
 def test_handoff_stays_open_below_threshold_for_standard_intent():
@@ -35,3 +35,19 @@ def test_handoff_stays_open_below_threshold_for_standard_intent():
 
     assert decision.triggered is False
     assert decision.risk_score < 75
+
+
+def test_partial_fraud_phrase_raises_intent_severity_early():
+    session = CallSession(emotion_score=55, consecutive_system_errors=0)
+    cache = RuntimeSettingsCache(Settings())
+    cache.set_handoff(HandoffSettingsSnapshot(
+        stt_confidence_weight=0.3,
+        emotion_delta_threshold=15,
+        max_sequential_errors=2,
+    ))
+    service = HandoffService(cache)
+
+    decision = service.evaluate(session, None, "Kartım çal")
+
+    assert decision.intent_severity >= 1.35
+    assert decision.risk_score > 18

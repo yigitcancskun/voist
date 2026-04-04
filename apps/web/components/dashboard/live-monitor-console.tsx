@@ -1,0 +1,1111 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import {
+  AiChat02Icon,
+  AiVoiceIcon,
+  Alert02Icon,
+  BubbleChatAddIcon,
+  StopLossOrderIcon,
+} from "@hugeicons/core-free-icons";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Textarea } from "@/components/ui/textarea";
+import type { LiveWorkspaceTurn, RiskBreakdown, SessionDetail, SessionSummary, SocketEvent } from "@/lib/types";
+
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE_URL ?? "ws://localhost:8000";
+
+const DEFAULT_RISK: RiskBreakdown = {
+  risk_score: 0,
+  emotion_risk: 0,
+  stt_risk: 0,
+  error_risk: 0,
+  intent_severity: 1,
+  triggered: false,
+  reason: "",
+};
+
+type PipelineState = {
+  stage: string;
+  turnStartedAt: number | null;
+  sttPartialMs: number | null;
+  sttFinalMs: number | null;
+  prefixMs: number | null;
+  firstTokenMs: number | null;
+  totalMs: number | null;
+  backendFirstTokenMs: number | null;
+  backendTotalMs: number | null;
+  ttsProvider: string;
+  ttsMode: string;
+};
+
+const DEFAULT_PIPELINE: PipelineState = {
+  stage: "Idle",
+  turnStartedAt: null,
+  sttPartialMs: null,
+  sttFinalMs: null,
+  prefixMs: null,
+  firstTokenMs: null,
+  totalMs: null,
+  backendFirstTokenMs: null,
+  backendTotalMs: null,
+  ttsProvider: "-",
+  ttsMode: "-",
+};
+
+let playbackQueue: Promise<void> = Promise.resolve();
+
+export function LiveMonitorConsole({
+  initialSessions,
+  initialDetail,
+}: {
+  initialSessions: SessionSummary[];
+  initialDetail: SessionDetail | null;
+}) {
+  const [sessions, setSessions] = useState(initialSessions);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(initialDetail?.session.id ?? initialSessions[0]?.id ?? null);
+  const [turns, setTurns] = useState<LiveWorkspaceTurn[]>(
+    initialDetail?.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })) ?? []
+  );
+  const [partialTranscript, setPartialTranscript] = useState("");
+  const [risk, setRisk] = useState<RiskBreakdown>(DEFAULT_RISK);
+  const [pipeline, setPipeline] = useState<PipelineState>(DEFAULT_PIPELINE);
+  const [connectionState, setConnectionState] = useState<"Ready" | "Reconnecting...">("Reconnecting...");
+  const [composerValue, setComposerValue] = useState("");
+  const [micState, setMicState] = useState<"idle" | "recording" | "error">("idle");
+  const [micError, setMicError] = useState("");
+  const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
+  const socketRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const connectPromiseRef = useRef<Promise<WebSocket> | null>(null);
+  const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  const partialTranscriptRef = useRef("");
+  const turnStartedAtRef = useRef<number | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const speechActiveRef = useRef(false);
+  const lastSpeechAtRef = useRef(0);
+  const utterancePendingRef = useRef(false);
+  const firstTokenSeenRef = useRef(false);
+  const interactionModeRef = useRef<"listening" | "processing" | "speaking">("listening");
+
+  const selectedSession = sessions.find((session) => session.id === selectedSessionId) ?? initialDetail?.session ?? null;
+  const riskProgress = Math.min(100, Math.max(0, risk.risk_score));
+  const isOnline = connectionState === "Ready";
+  const liveStatusLabel = getLiveStatusLabel(micState, pipeline.stage);
+  const liveStatusLatency = getLiveStatusLatency(pipeline);
+
+  useEffect(() => {
+    selectedSessionIdRef.current = selectedSessionId;
+  }, [selectedSessionId]);
+
+  function updatePartialTranscript(value: string) {
+    partialTranscriptRef.current = value;
+    setPartialTranscript(value);
+  }
+
+  const statusTone = useMemo(() => {
+    if (risk.triggered) {
+      return "border-destructive/40 bg-destructive/10 text-destructive";
+    }
+    if (risk.risk_score >= 75) {
+      return "border-amber-400/50 bg-amber-100/70 text-amber-900";
+    }
+    return "border-emerald-300/60 bg-emerald-100/70 text-emerald-900";
+  }, [risk]);
+
+  function scheduleReconnect() {
+    if (reconnectTimerRef.current !== null) {
+      return;
+    }
+    reconnectTimerRef.current = window.setTimeout(() => {
+      reconnectTimerRef.current = null;
+      void ensureSocketOpen().catch(() => null);
+    }, 1500);
+  }
+
+  function attachSocketListeners(ws: WebSocket) {
+    ws.onopen = () => {
+      setConnectionState("Ready");
+      setMicError("");
+    };
+    ws.onclose = () => {
+      if (socketRef.current === ws) {
+        socketRef.current = null;
+      }
+      connectPromiseRef.current = null;
+      setConnectionState("Reconnecting...");
+      scheduleReconnect();
+    };
+    ws.onerror = () => {
+      setConnectionState("Reconnecting...");
+    };
+    ws.onmessage = (event) => {
+      const incoming = JSON.parse(event.data) as SocketEvent;
+      if (selectedSessionIdRef.current && incoming.session_id !== selectedSessionIdRef.current) {
+        return;
+      }
+
+      if (incoming.type === "session.state") {
+        const state = String(incoming.payload.state ?? "LIVE");
+        setSessions((current) => upsertSession(current, incoming.session_id, { state }));
+        setSelectedSessionId((current) => current ?? incoming.session_id);
+        return;
+      }
+
+      if (incoming.type === "transcript.partial") {
+        const sttPartialMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        setPipeline((current) => ({
+          ...current,
+          stage: "Voice transcribing",
+          sttPartialMs,
+        }));
+        updatePartialTranscript(String(incoming.payload.text ?? ""));
+        return;
+      }
+
+      if (incoming.type === "transcript.final") {
+        const text = String(incoming.payload.text ?? "").trim() || partialTranscriptRef.current.trim();
+        const sttFinalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        firstTokenSeenRef.current = false;
+        interactionModeRef.current = "processing";
+        setPipeline((current) => ({
+          ...current,
+          stage: "LLM review",
+          sttFinalMs,
+        }));
+        updatePartialTranscript("");
+        if (text) {
+          setTurns((current) => [...current, makeTurn("USER", "stt", text, { latencyMs: sttFinalMs, phaseLabel: "STT final" })]);
+        }
+        return;
+      }
+
+      if (incoming.type === "prefix.response") {
+        interactionModeRef.current = "speaking";
+        void queueSpeechPlayback(incoming.payload, audioContextRef.current);
+        const prefixMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        setPipeline((current) => ({
+          ...current,
+          stage: "Playing reply",
+          prefixMs,
+          ttsProvider: String(incoming.payload.provider ?? current.ttsProvider),
+          ttsMode: incoming.payload.audio_b64 ? "Avaz2 audio" : "Browser fallback",
+        }));
+        setTurns((current) => [
+          ...current,
+          makeTurn("PREFIX", "prefix", String(incoming.payload.text ?? ""), {
+            latencyMs: prefixMs,
+            phaseLabel: "Prefix",
+          }),
+        ]);
+        return;
+      }
+
+      if (incoming.type === "llm.token") {
+        const token = String(incoming.payload.text ?? incoming.payload.token ?? "");
+        if (!firstTokenSeenRef.current) {
+          firstTokenSeenRef.current = true;
+          const firstTokenMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+          setPipeline((current) => ({
+            ...current,
+            stage: "Generating answer",
+            firstTokenMs,
+          }));
+        }
+        setTurns((current) => appendStreamingAssistant(current, token));
+        return;
+      }
+
+      if (incoming.type === "main.response") {
+        const text = String(incoming.payload.text ?? "");
+        const totalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        interactionModeRef.current = "speaking";
+        void queueSpeechPlayback(incoming.payload, audioContextRef.current).finally(() => {
+          interactionModeRef.current = "listening";
+          utterancePendingRef.current = false;
+          speechActiveRef.current = false;
+          updatePartialTranscript("");
+          setPipeline((current) => ({
+            ...current,
+            stage: "Listening",
+          }));
+        });
+        setPipeline((current) => ({
+          ...current,
+          stage: "Playing reply",
+          totalMs,
+          backendFirstTokenMs: Number(incoming.payload.latency_ms ?? current.backendFirstTokenMs ?? 0),
+          backendTotalMs: Number(incoming.payload.total_latency_ms ?? current.backendTotalMs ?? 0),
+          ttsProvider: String(incoming.payload.provider ?? current.ttsProvider),
+          ttsMode: incoming.payload.audio_b64 ? "Avaz2 audio" : "Browser fallback",
+        }));
+        setTurns((current) => finalizeAssistant(current, text, { latencyMs: totalMs, phaseLabel: "LLM + TTS" }));
+        return;
+      }
+
+      if (incoming.type === "risk.update" || incoming.type === "handoff.triggered") {
+        setRisk(normalizeRisk(incoming.payload));
+      }
+
+      if (incoming.type === "handoff.triggered") {
+        interactionModeRef.current = "listening";
+        utterancePendingRef.current = false;
+        setTurns((current) => [...current, makeTurn("HANDOFF", "handoff", String(incoming.payload.text ?? "Escalation to a live agent has started."))]);
+        setSessions((current) =>
+          upsertSession(current, incoming.session_id, {
+            state: "HANDOFF_TRIGGERED",
+            handoff_reason: String(incoming.payload.reason ?? ""),
+          })
+        );
+      }
+    };
+  }
+
+  async function ensureSocketOpen() {
+    const current = socketRef.current;
+    if (current?.readyState === WebSocket.OPEN) {
+      return current;
+    }
+    if (connectPromiseRef.current) {
+      return connectPromiseRef.current;
+    }
+
+    setConnectionState("Reconnecting...");
+    connectPromiseRef.current = new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(`${WS_BASE}/ws/live-session`);
+      socketRef.current = ws;
+      attachSocketListeners(ws);
+
+      const timeout = window.setTimeout(() => {
+        if (socketRef.current === ws) {
+          socketRef.current = null;
+        }
+        connectPromiseRef.current = null;
+        try {
+          ws.close();
+        } catch {
+          return;
+        }
+        reject(new Error("WebSocket connection timeout"));
+      }, 4000);
+
+      ws.addEventListener(
+        "open",
+        () => {
+          window.clearTimeout(timeout);
+          connectPromiseRef.current = null;
+          resolve(ws);
+        },
+        { once: true }
+      );
+      ws.addEventListener(
+        "error",
+        () => {
+          window.clearTimeout(timeout);
+          connectPromiseRef.current = null;
+          reject(new Error("WebSocket connection failed"));
+        },
+        { once: true }
+      );
+    });
+
+    return connectPromiseRef.current;
+  }
+
+  useEffect(() => {
+    void ensureSocketOpen().catch(() => null);
+
+    return () => {
+      stopMicrophoneCapture(false).catch(() => null);
+      if (reconnectTimerRef.current !== null) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      connectPromiseRef.current = null;
+      const current = socketRef.current;
+      socketRef.current = null;
+      if (current && current.readyState !== WebSocket.CLOSED) {
+        current.close();
+      }
+    };
+  }, []);
+
+  async function startSession() {
+    let socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      try {
+        socket = await ensureSocketOpen();
+      } catch {
+        setMicError("The live stream connection is not ready. Wait for the backend websocket connection.");
+        return;
+      }
+    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setMicError("The live stream connection is not ready. Wait for the backend websocket connection.");
+      return;
+    }
+
+    const sessionId =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? `sim_${crypto.randomUUID().slice(0, 8)}`
+        : `sim_${Math.random().toString(16).slice(2, 10)}`;
+
+    setSelectedSessionId(sessionId);
+    selectedSessionIdRef.current = sessionId;
+    setTurns([]);
+    updatePartialTranscript("");
+    setComposerValue("");
+    setRisk(DEFAULT_RISK);
+    turnStartedAtRef.current = null;
+    setPipeline({ ...DEFAULT_PIPELINE, stage: "Listening" });
+    utterancePendingRef.current = false;
+    speechActiveRef.current = false;
+    firstTokenSeenRef.current = false;
+    interactionModeRef.current = "listening";
+    setSessions((current) =>
+      upsertSession(current, sessionId, {
+        state: "LIVE",
+        emotion_score: 50,
+        latest_emotion_delta: 0,
+        handoff_reason: null,
+        started_at: new Date().toISOString(),
+      })
+    );
+    socket.send(JSON.stringify({ event: "session.start", metadata: { call_id: sessionId } }));
+    await startMicrophoneCapture();
+  }
+
+  async function openSession(sessionId: string) {
+    if (sessionId === selectedSessionId || loadingSessionId || micState === "recording") {
+      return;
+    }
+
+    setLoadingSessionId(sessionId);
+    try {
+      const response = await fetch(`${API_BASE}/api/sessions/${sessionId}`, { cache: "no-store" });
+      if (!response.ok) {
+        throw new Error("Session detail request failed");
+      }
+      const detail = (await response.json()) as SessionDetail;
+      setSelectedSessionId(sessionId);
+      selectedSessionIdRef.current = sessionId;
+      setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })));
+      updatePartialTranscript("");
+      setComposerValue("");
+      setPipeline(DEFAULT_PIPELINE);
+      setRisk((current) => ({ ...DEFAULT_RISK, reason: detail.session.handoff_reason ?? current.reason }));
+    } catch {
+      setMicError("Failed to load session history.");
+    } finally {
+      setLoadingSessionId(null);
+    }
+  }
+
+  function sendTurn() {
+    const socket = socketRef.current;
+    const text = composerValue.trim();
+    if (!socket || socket.readyState !== WebSocket.OPEN || !selectedSessionId || !text) {
+      return;
+    }
+    firstTokenSeenRef.current = false;
+    interactionModeRef.current = "processing";
+    const turnStartedAt = performance.now();
+    turnStartedAtRef.current = turnStartedAt;
+    setPipeline({
+      ...DEFAULT_PIPELINE,
+      stage: "LLM review",
+      turnStartedAt,
+    });
+    utterancePendingRef.current = true;
+    socket.send(JSON.stringify({ event: "transcript.final", payload: { text } }));
+    setComposerValue("");
+  }
+
+  async function startMicrophoneCapture() {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !selectedSessionIdRef.current) {
+      return;
+    }
+
+    try {
+      await stopMicrophoneCapture(false);
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      const audioContext = new AudioContext();
+      const source = audioContext.createMediaStreamSource(stream);
+      const processor = audioContext.createScriptProcessor(4096, 1, 1);
+      await audioContext.resume();
+
+      processor.onaudioprocess = (event) => {
+        const currentSocket = socketRef.current;
+        const activeSessionId = selectedSessionIdRef.current;
+        if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN || !activeSessionId) {
+          return;
+        }
+        if (interactionModeRef.current !== "listening") {
+          return;
+        }
+        const input = event.inputBuffer.getChannelData(0);
+        const rms = calculateRms(input);
+        const now = performance.now();
+        if (rms > 0.018) {
+          if (!speechActiveRef.current) {
+            turnStartedAtRef.current = now;
+            setPipeline({
+              ...DEFAULT_PIPELINE,
+              stage: "Listening",
+              turnStartedAt: now,
+            });
+          }
+          speechActiveRef.current = true;
+          lastSpeechAtRef.current = now;
+        } else if (
+          speechActiveRef.current &&
+          !utterancePendingRef.current &&
+          (now - lastSpeechAtRef.current) > 900
+        ) {
+          speechActiveRef.current = false;
+          utterancePendingRef.current = true;
+          interactionModeRef.current = "processing";
+          setPipeline((current) => ({
+            ...current,
+            stage: "Voice transcribing",
+          }));
+          currentSocket.send(JSON.stringify({ event: "transcript.final", payload: { text: "" } }));
+        }
+        const pcm16 = floatTo16BitPCM(downsampleBuffer(input, audioContext.sampleRate, 16000));
+        currentSocket.send(
+          JSON.stringify({
+            event: "audio.chunk",
+            payload: {
+              data: arrayBufferToBase64(pcm16.buffer),
+            },
+          })
+        );
+      };
+
+      source.connect(processor);
+      processor.connect(audioContext.destination);
+
+      mediaStreamRef.current = stream;
+      audioContextRef.current = audioContext;
+      sourceNodeRef.current = source;
+      processorRef.current = processor;
+      setMicError("");
+      setMicState("recording");
+    } catch (error) {
+      setMicState("error");
+      setMicError(error instanceof Error ? error.message : "Microphone access failed");
+    }
+  }
+
+  async function stopMicrophoneCapture(sendFinalization = true) {
+    const socket = socketRef.current;
+    const activeSessionId = selectedSessionIdRef.current;
+
+    processorRef.current?.disconnect();
+    sourceNodeRef.current?.disconnect();
+    processorRef.current = null;
+    sourceNodeRef.current = null;
+
+    mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
+    mediaStreamRef.current = null;
+
+    if (audioContextRef.current) {
+      await audioContextRef.current.close();
+      audioContextRef.current = null;
+    }
+
+    if (micState !== "error") {
+      setMicState("idle");
+    }
+    speechActiveRef.current = false;
+    utterancePendingRef.current = false;
+    interactionModeRef.current = "listening";
+    turnStartedAtRef.current = null;
+    updatePartialTranscript("");
+
+    if (sendFinalization && socket && socket.readyState === WebSocket.OPEN && activeSessionId) {
+      utterancePendingRef.current = true;
+      socket.send(JSON.stringify({ event: "transcript.final", payload: { text: "" } }));
+      socket.send(JSON.stringify({ event: "session.end" }));
+    }
+  }
+
+  return (
+    <div className="rounded-[2.25rem] border border-border/70 bg-card/80 p-6 shadow-sm backdrop-blur">
+      <div className="flex items-center justify-between gap-4">
+        <h1 className="text-4xl font-semibold tracking-tight text-foreground">Live Monitor</h1>
+        <Button
+          type="button"
+          variant="outline"
+          className={`rounded-full px-4 py-2 text-sm font-medium ${
+            isOnline
+              ? "border-emerald-300/70 bg-emerald-100/70 text-emerald-900"
+              : "border-destructive/40 bg-destructive/10 text-destructive"
+          }`}
+        >
+          <span
+            className={`mr-2 inline-block h-2.5 w-2.5 rounded-full ${
+              isOnline ? "bg-emerald-500" : "bg-destructive"
+            }`}
+          />
+          {isOnline ? "Online" : "Offline"}
+        </Button>
+      </div>
+
+      <div className={`mt-6 rounded-[2rem] border p-8 shadow-sm transition ${risk.triggered ? "border-destructive/40 bg-destructive/5 ring-2 ring-destructive/20" : "border-border/70 bg-background/70"}`}>
+        <div className="flex items-start gap-6">
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <h2 className="text-6xl font-semibold leading-none tracking-tight text-foreground">Start the conversation here</h2>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              {micState === "recording" ? (
+                <Button className="rounded-[1.3rem] bg-destructive px-8 py-7 text-2xl font-semibold text-white hover:bg-destructive/90" onClick={() => stopMicrophoneCapture(true)}>
+                  <HugeiconsIcon icon={StopLossOrderIcon} data-icon="inline-start" strokeWidth={1.8} />
+                  End Call
+                </Button>
+              ) : (
+                <Button className="rounded-[1.3rem] px-8 py-7 text-2xl font-semibold" onClick={startSession}>
+                  <HugeiconsIcon icon={AiVoiceIcon} data-icon="inline-start" strokeWidth={1.8} />
+                  Start Call
+                </Button>
+              )}
+              <Badge variant="outline" className="rounded-full border-border/70 bg-background/80 px-4 py-2 text-sm font-medium text-foreground">
+                {liveStatusLabel}
+                {liveStatusLatency !== null ? ` · ${liveStatusLatency.toFixed(0)} ms` : ""}
+              </Badge>
+            </div>
+            {micError ? <p className="text-sm font-medium text-destructive">{micError}</p> : null}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-6 grid gap-6 xl:grid-cols-[18rem_minmax(0,1.3fr)_22rem]">
+        <div className="rounded-[2rem] border border-border/70 bg-background/65 p-4">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <p className="text-lg font-semibold text-foreground">Sessions</p>
+              <p className="text-sm text-muted-foreground">Start a new call or open an older one.</p>
+            </div>
+            <Button className="rounded-full" onClick={startSession} disabled={micState === "recording"}>
+              New Session
+            </Button>
+          </div>
+
+          <ScrollArea className="mt-4 h-[42rem] pr-2">
+            <div className="flex flex-col gap-3">
+              {sessions.map((session) => (
+                <button
+                  key={session.id}
+                  type="button"
+                  onClick={() => void openSession(session.id)}
+                  disabled={micState === "recording"}
+                  className={`rounded-[1.35rem] border p-4 text-left transition ${
+                    session.id === selectedSessionId
+                      ? "border-primary/40 bg-primary/10"
+                      : "border-border/70 bg-card/75 hover:border-primary/20 hover:bg-background"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="truncate text-sm font-semibold text-foreground">{formatSessionLabel(session.id)}</span>
+                    <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] uppercase tracking-[0.18em] text-foreground">
+                      {session.state}
+                    </Badge>
+                  </div>
+                  <p className="mt-2 text-xs text-muted-foreground">{formatSessionTime(session.started_at)}</p>
+                  {loadingSessionId === session.id ? (
+                    <p className="mt-2 text-xs font-medium text-primary">Loading...</p>
+                  ) : null}
+                </button>
+              ))}
+            </div>
+          </ScrollArea>
+        </div>
+
+        <div className="rounded-[2rem] border border-border/70 bg-background/65 p-6">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <div>
+              <p className="text-lg font-semibold text-foreground">Live chat</p>
+              <p className="text-sm text-muted-foreground">Real-time customer and banking agent messages.</p>
+            </div>
+            <Badge variant="outline" className={`rounded-full px-4 py-2 text-sm ${statusTone}`}>
+              {risk.triggered ? "Triggered" : risk.risk_score >= 75 ? "At threshold" : "Stable"}
+            </Badge>
+          </div>
+
+          <div className="mb-4 rounded-[1.5rem] border border-border/70 bg-card/70 p-4">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <p className="text-sm font-medium text-foreground">Type a customer message</p>
+              <Button variant="outline" className="rounded-full" onClick={sendTurn} disabled={!selectedSessionId || !composerValue.trim()}>
+                <HugeiconsIcon icon={BubbleChatAddIcon} data-icon="inline-start" strokeWidth={1.8} />
+                Send
+              </Button>
+            </div>
+            <Textarea
+              value={composerValue}
+              onChange={(event) => setComposerValue(event.target.value)}
+              placeholder="Example: Kartım çalındı ve hesabımda şüpheli işlem görüyorum."
+              className="min-h-24 resize-none rounded-[1rem] border-border/70 bg-background"
+            />
+          </div>
+
+          <ScrollArea className="h-[34rem] rounded-[1.75rem] border border-border/70 bg-card/75 px-4 py-5">
+            <div className="flex flex-col gap-4">
+              {turns.length === 0 && !partialTranscript ? (
+                <div className="flex min-h-[18rem] items-center justify-center text-center text-2xl text-muted-foreground">
+                  Messages will appear here when the live call starts.
+                </div>
+              ) : null}
+
+              {turns.map((turn) => (
+                <div key={turn.id} className={`flex ${messageAlign(turn.role)}`}>
+                  <div className={`max-w-[78%] rounded-[1.6rem] px-4 py-3 shadow-sm ${bubbleTone(turn.role)}`}>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="text-sm font-semibold">{bubbleLabel(turn.role)}</span>
+                      <div className="flex items-center gap-2">
+                        {turn.latency_ms !== null && turn.latency_ms !== undefined ? (
+                          <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                            {turn.latency_ms.toFixed(0)} ms
+                          </span>
+                        ) : null}
+                        <span className="text-[11px] uppercase tracking-[0.24em] opacity-60">{turn.route ?? "n/a"}</span>
+                      </div>
+                    </div>
+                    <p className="mt-2 whitespace-pre-wrap text-base leading-7">{turn.content}</p>
+                  </div>
+                </div>
+              ))}
+
+              {partialTranscript ? (
+                <div className="flex justify-end">
+                  <div className="max-w-[78%] rounded-[1.6rem] border border-primary/25 bg-primary/10 px-4 py-3 text-foreground shadow-sm">
+                    <div className="flex items-center gap-2 text-sm font-semibold">
+                      <HugeiconsIcon icon={AiChat02Icon} strokeWidth={1.8} />
+                      Listening
+                      {pipeline.sttPartialMs !== null ? (
+                        <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                          {pipeline.sttPartialMs.toFixed(0)} ms
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-2 whitespace-pre-wrap text-base leading-7">{partialTranscript}</p>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          </ScrollArea>
+        </div>
+
+        <div className="space-y-4">
+          <div className="rounded-[1.75rem] border border-border/70 bg-card/75 p-5 shadow-sm">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-lg font-semibold text-foreground">Live pipeline</p>
+                <p className="text-sm text-muted-foreground">WebSocket turn processing in milliseconds.</p>
+              </div>
+              <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-4 py-2 text-sm text-foreground">
+                {pipeline.stage}
+              </Badge>
+            </div>
+
+            <div className="mt-5 grid gap-3">
+              <RiskRow label="STT partial" value={pipeline.sttPartialMs} suffix=" ms" />
+              <RiskRow label="STT final" value={pipeline.sttFinalMs} suffix=" ms" />
+              <RiskRow label="Prefix reply" value={pipeline.prefixMs} suffix=" ms" />
+              <RiskRow label="First token" value={pipeline.firstTokenMs} suffix=" ms" />
+              <RiskRow label="Full response" value={pipeline.totalMs} suffix=" ms" />
+              <RiskRow label="Backend first token" value={pipeline.backendFirstTokenMs} suffix=" ms" />
+              <RiskRow label="Backend total" value={pipeline.backendTotalMs} suffix=" ms" />
+            </div>
+
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-3 py-1.5 text-xs text-foreground">
+                TTS provider: {pipeline.ttsProvider}
+              </Badge>
+              <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-3 py-1.5 text-xs text-foreground">
+                Output: {pipeline.ttsMode}
+              </Badge>
+            </div>
+          </div>
+
+          <div className={`rounded-[1.75rem] border p-5 shadow-sm ${risk.triggered ? "border-destructive/40 bg-destructive/5" : "border-border/70 bg-card/75"}`}>
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-lg font-semibold text-foreground">Live risk card</p>
+                <p className="text-sm text-muted-foreground">Dynamic handoff score and component breakdown.</p>
+              </div>
+              <Badge variant="outline" className={`rounded-full px-4 py-2 text-sm ${statusTone}`}>
+                {risk.risk_score.toFixed(1)}
+              </Badge>
+            </div>
+
+            <div className="mt-5">
+              <div className="mb-2 flex items-center justify-between text-sm text-muted-foreground">
+                <span>Risk progress</span>
+                <span>Threshold 75</span>
+              </div>
+              <div className="relative h-4 rounded-full bg-muted">
+                <div className={`h-4 rounded-full transition-all ${risk.triggered ? "bg-destructive" : "bg-primary"}`} style={{ width: `${riskProgress}%` }} />
+                <div className="absolute inset-y-[-4px] w-[2px] bg-foreground/70" style={{ left: "75%" }} />
+              </div>
+              {risk.triggered ? (
+                <div className="mt-3 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm font-medium text-destructive">
+                  Handoff threshold crossed.
+                </div>
+              ) : null}
+            </div>
+
+            <div className="mt-5 grid gap-3">
+              <RiskRow label="Emotion risk" value={risk.emotion_risk} />
+              <RiskRow label="STT risk" value={risk.stt_risk} />
+              <RiskRow label="Error risk" value={risk.error_risk} />
+              <RiskRow label="Intent severity" value={risk.intent_severity} suffix="x" />
+            </div>
+          </div>
+
+          <div className="rounded-[1.75rem] border border-border/70 bg-card/75 p-5 shadow-sm">
+            <div className="flex items-center gap-2">
+              <HugeiconsIcon icon={Alert02Icon} strokeWidth={1.8} className="text-primary" />
+              <p className="text-lg font-semibold text-foreground">Handoff reason</p>
+            </div>
+            <p className="mt-3 text-sm leading-6 text-muted-foreground">
+              {risk.reason || selectedSession?.handoff_reason || "No handoff has been triggered yet. A human-readable reason will appear here when risk updates justify escalation."}
+            </p>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function queueSpeechPlayback(payload: Record<string, unknown>, audioContext: AudioContext | null) {
+  const text = String(payload.text ?? "").trim();
+  const audioB64 = typeof payload.audio_b64 === "string" ? payload.audio_b64 : "";
+  const contentType = typeof payload.content_type === "string" ? payload.content_type : "audio/wav";
+
+  if (!text && !audioB64) {
+    return Promise.resolve();
+  }
+
+  playbackQueue = playbackQueue
+    .catch(() => undefined)
+    .then(async () => {
+      if (audioB64) {
+        try {
+          await playBase64Audio(audioB64, contentType, audioContext);
+          return;
+        } catch {
+          await speakText(text);
+          return;
+        }
+      }
+      await speakText(text);
+    });
+
+  return playbackQueue;
+}
+
+function normalizeRisk(payload: Record<string, unknown>): RiskBreakdown {
+  return {
+    risk_score: Number(payload.risk_score ?? 0),
+    emotion_risk: Number(payload.emotion_risk ?? 0),
+    stt_risk: Number(payload.stt_risk ?? 0),
+    error_risk: Number(payload.error_risk ?? 0),
+    intent_severity: Number(payload.intent_severity ?? 1),
+    triggered: Boolean(payload.triggered ?? false),
+    reason: String(payload.reason ?? ""),
+  };
+}
+
+function makeTurn(
+  role: string,
+  route: string,
+  content: string,
+  options?: {
+    latencyMs?: number | null;
+    phaseLabel?: string | null;
+    status?: "partial" | "streaming" | "final";
+  }
+): LiveWorkspaceTurn {
+  return {
+    id: `${role}-${route}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+    role,
+    route,
+    content,
+    created_at: new Date().toISOString(),
+    status: options?.status ?? "final",
+    latency_ms: options?.latencyMs ?? null,
+    phase_label: options?.phaseLabel ?? null,
+  };
+}
+
+function appendStreamingAssistant(turns: LiveWorkspaceTurn[], token: string): LiveWorkspaceTurn[] {
+  const last = turns[turns.length - 1];
+  if (last && last.role === "ASSISTANT" && last.status === "streaming") {
+    return turns.map((turn, index) =>
+      index === turns.length - 1 ? { ...turn, content: `${turn.content}${token}` } : turn
+    );
+  }
+  return [
+    ...turns,
+    {
+      id: `ASSISTANT-main-${Date.now()}`,
+      role: "ASSISTANT",
+      route: "main",
+      content: token,
+      created_at: new Date().toISOString(),
+      status: "streaming",
+      latency_ms: null,
+      phase_label: "Streaming",
+    },
+  ];
+}
+
+function finalizeAssistant(
+  turns: LiveWorkspaceTurn[],
+  content: string,
+  options?: {
+    latencyMs?: number | null;
+    phaseLabel?: string | null;
+  }
+): LiveWorkspaceTurn[] {
+  const last = turns[turns.length - 1];
+  if (last && last.role === "ASSISTANT" && last.status === "streaming") {
+    return turns.map((turn, index) =>
+      index === turns.length - 1
+        ? {
+            ...turn,
+            content,
+            status: "final",
+            latency_ms: options?.latencyMs ?? turn.latency_ms ?? null,
+            phase_label: options?.phaseLabel ?? turn.phase_label ?? null,
+          }
+        : turn
+    );
+  }
+  return [...turns, makeTurn("ASSISTANT", "main", content, options)];
+}
+
+function upsertSession(current: SessionSummary[], sessionId: string, patch: Partial<SessionSummary>): SessionSummary[] {
+  const existing = current.find((session) => session.id === sessionId);
+  if (!existing) {
+    return [
+      {
+        id: sessionId,
+        state: "LIVE",
+        emotion_score: 50,
+        latest_emotion_delta: 0,
+        handoff_reason: null,
+        started_at: new Date().toISOString(),
+        ...patch,
+      },
+      ...current,
+    ];
+  }
+  return current.map((session) => (session.id === sessionId ? { ...session, ...patch, id: sessionId } : session));
+}
+
+function bubbleLabel(role: string) {
+  if (role === "USER") return "Customer";
+  if (role === "ASSISTANT") return "Agent";
+  if (role === "PREFIX") return "Prefix";
+  if (role === "HANDOFF") return "Handoff";
+  return role;
+}
+
+function bubbleTone(role: string) {
+  if (role === "USER") return "border-primary/25 bg-primary text-primary-foreground";
+  if (role === "ASSISTANT") return "border-border/70 bg-background text-foreground";
+  if (role === "PREFIX") return "border-border/70 bg-muted/60 text-foreground";
+  if (role === "HANDOFF") return "border-destructive/30 bg-destructive/10 text-destructive";
+  return "border-border/70 bg-card text-foreground";
+}
+
+function messageAlign(role: string) {
+  if (role === "USER") return "justify-end";
+  return "justify-start";
+}
+
+function formatSessionLabel(sessionId: string) {
+  return sessionId.length > 18 ? `${sessionId.slice(0, 18)}...` : sessionId;
+}
+
+function formatSessionTime(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function getLiveStatusLabel(micState: "idle" | "recording" | "error", stage: string) {
+  if (micState === "error") {
+    return "Microphone error";
+  }
+  if (micState !== "recording") {
+    return "Call idle";
+  }
+  if (stage === "Voice transcribing") {
+    return "Voice transcribing";
+  }
+  if (stage === "LLM review" || stage === "Generating answer") {
+    return "LLM review";
+  }
+  if (stage === "Playing reply") {
+    return "Playing TTS reply";
+  }
+  if (stage === "Listening") {
+    return "Listening to customer";
+  }
+  return stage;
+}
+
+function getLiveStatusLatency(pipeline: PipelineState) {
+  if (pipeline.stage === "Voice transcribing") {
+    return pipeline.sttFinalMs ?? pipeline.sttPartialMs;
+  }
+  if (pipeline.stage === "LLM review" || pipeline.stage === "Generating answer") {
+    return pipeline.firstTokenMs ?? pipeline.prefixMs ?? pipeline.sttFinalMs;
+  }
+  if (pipeline.stage === "Playing reply") {
+    return pipeline.totalMs ?? pipeline.prefixMs;
+  }
+  return null;
+}
+
+function RiskRow({ label, value, suffix = "" }: { label: string; value: number | null; suffix?: string }) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/70 px-3 py-2">
+      <span className="text-sm text-muted-foreground">{label}</span>
+      <span className="text-sm font-semibold text-foreground">
+        {value === null ? "Waiting" : `${value.toFixed(1)}${suffix}`}
+      </span>
+    </div>
+  );
+}
+
+function downsampleBuffer(buffer: Float32Array, inputSampleRate: number, outputSampleRate: number) {
+  if (outputSampleRate >= inputSampleRate) {
+    return buffer;
+  }
+
+  const sampleRateRatio = inputSampleRate / outputSampleRate;
+  const newLength = Math.round(buffer.length / sampleRateRatio);
+  const result = new Float32Array(newLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.round((offsetResult + 1) * sampleRateRatio);
+    let accum = 0;
+    let count = 0;
+
+    for (let index = offsetBuffer; index < nextOffsetBuffer && index < buffer.length; index += 1) {
+      accum += buffer[index];
+      count += 1;
+    }
+
+    result[offsetResult] = count > 0 ? accum / count : 0;
+    offsetResult += 1;
+    offsetBuffer = nextOffsetBuffer;
+  }
+
+  return result;
+}
+
+function floatTo16BitPCM(buffer: Float32Array) {
+  const output = new Int16Array(buffer.length);
+  for (let index = 0; index < buffer.length; index += 1) {
+    const sample = Math.max(-1, Math.min(1, buffer[index]));
+    output[index] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+  }
+  return output;
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer) {
+  let binary = "";
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    const chunk = bytes.subarray(index, index + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+
+  return btoa(binary);
+}
+
+function calculateRms(buffer: Float32Array) {
+  let sum = 0;
+  for (let index = 0; index < buffer.length; index += 1) {
+    sum += buffer[index] * buffer[index];
+  }
+  return Math.sqrt(sum / buffer.length);
+}
+
+async function playBase64Audio(audioB64: string, contentType: string, audioContext: AudioContext | null) {
+  const binary = atob(audioB64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  if (audioContext && audioContext.state !== "closed") {
+    await audioContext.resume();
+    const audioBuffer = await audioContext.decodeAudioData(bytes.buffer.slice(0));
+    const source = audioContext.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(audioContext.destination);
+    await new Promise<void>((resolve) => {
+      source.onended = () => resolve();
+      source.start(0);
+    });
+    return;
+  }
+  const blob = new Blob([bytes], { type: contentType });
+  const url = URL.createObjectURL(blob);
+  try {
+    const audio = new Audio(url);
+    await audio.play();
+    await new Promise<void>((resolve) => {
+      audio.onended = () => resolve();
+      audio.onerror = () => resolve();
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function speakText(text: string) {
+  if (!text || typeof window === "undefined" || !("speechSynthesis" in window)) {
+    return;
+  }
+  window.speechSynthesis.cancel();
+  await new Promise<void>((resolve) => {
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "tr-TR";
+    utterance.rate = 1.05;
+    utterance.onend = () => resolve();
+    utterance.onerror = () => resolve();
+    window.speechSynthesis.speak(utterance);
+  });
+}

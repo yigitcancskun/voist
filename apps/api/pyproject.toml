@@ -13,6 +13,7 @@ dependencies = [
   "numpy>=2.2.0",
   "openai>=1.70.0",
   "pydantic-settings>=2.8.0",
+  "qdrant-client>=1.12.1",
   "python-multipart>=0.0.20",
   "scikit-learn>=1.6.0",
   "sqlalchemy>=2.0.38",

@@ -15,6 +15,7 @@ import {
 import { cn } from "@/lib/utils"
 
 const NAV_ITEMS = [
+  { href: "/live-monitor", label: "Live Monitor" },
   { href: "/live-ops", label: "Live Ops" },
   { href: "/session-intelligence", label: "Session Intelligence" },
   { href: "/dpo-review", label: "DPO Review" },

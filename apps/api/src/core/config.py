@@ -1,12 +1,15 @@
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(REPO_ROOT / ".env", REPO_ROOT / "apps" / "api" / ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -21,6 +24,8 @@ class Settings(BaseSettings):
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-5.4-mini"
     judge_model: str = "gpt-5.4"
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dimensions: int = 1536
     agent_profile: str = "turkish_banking"
     agent_display_name: str = "Turkish Banking Agent"
     agent_bank_name: str = "Demo Bank"
@@ -38,6 +43,12 @@ class Settings(BaseSettings):
     provider_tts_speaker_id: int = 0
     provider_tts_diffusion_steps: int = 5
     provider_tts_embedding_scale: float = 1.0
+
+    audio_storage_path: str = str(REPO_ROOT / "data" / "audio")
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: str | None = None
+    qdrant_rag_collection: str = "rag_documents"
+    qdrant_conversation_collection: str = "conversation_turns"
 
     emotion_model_id: str = "SeaBenSea/hubert-large-turkish-speech-emotion-recognition"
     emotion_weight: int = 20
