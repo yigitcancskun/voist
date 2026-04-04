@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from src.models.call import CallSession
 from src.models.dataset import DpoCandidate
 from src.models.enums import DpoStatus, SessionState, TurnRole
+from src.services.turkish_text import normalize_turkish_text
 
 logger = logging.getLogger(__name__)
 
@@ -25,15 +26,15 @@ class DPOBuilderService:
             return None
 
         if judge_score >= 8 and session.latest_emotion_delta >= 0:
-            chosen = assistant_turn.content
+            chosen = normalize_turkish_text(assistant_turn.content)
             rejected = self._synthetic_rejected(user_turn.content)
         else:
             chosen = self._synthetic_chosen(user_turn.content)
-            rejected = assistant_turn.content
+            rejected = normalize_turkish_text(assistant_turn.content)
 
         candidate = DpoCandidate(
             session_id=session.id,
-            prompt=user_turn.content,
+            prompt=normalize_turkish_text(user_turn.content),
             chosen=chosen,
             rejected=rejected,
             record_metadata={
@@ -98,11 +99,11 @@ class DPOBuilderService:
 
     def _synthetic_chosen(self, prompt: str) -> str:
         if "kart" in prompt.lower():
-            return "Kartinizi hemen guvenceye aldim. Simdi kimlik dogrulamasini hizlica tamamlayalim."
-        return "Talebinizi netlestirdim ve gerekli islemi kisa adimlarla hemen baslatiyorum."
+            return "Kartınızı hemen güvenceye aldım. Şimdi kimlik doğrulamasını hızlıca tamamlayalım."
+        return "Talebinizi netleştirdim ve gerekli işlemi kısa adımlarla hemen başlatıyorum."
 
     def _synthetic_rejected(self, prompt: str) -> str:
         return (
-            "Islemi baslatabilmem icin once detayli proseduru aktaracagim. "
-            "Lutfen tum adimlari sirasiyla bekleyin."
+            "İşlemi başlatabilmem için önce detaylı prosedürü aktaracağım. "
+            "Lütfen tüm adımları sırasıyla bekleyin."
         )

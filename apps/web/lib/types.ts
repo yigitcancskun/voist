@@ -44,6 +44,18 @@ export type DpoApproveResponse = {
   approved_at: string;
 };
 
+export type DpoCandidateUpdate = {
+  prompt?: string;
+  chosen?: string;
+  rejected?: string;
+};
+
+export type HandoffSettings = {
+  stt_confidence_weight: number;
+  emotion_delta_threshold: number;
+  max_sequential_errors: number;
+};
+
 export type SocketEvent = {
   type: string;
   session_id: string;

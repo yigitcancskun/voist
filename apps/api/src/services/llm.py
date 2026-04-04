@@ -4,6 +4,7 @@ from collections.abc import AsyncIterator
 from openai import AsyncOpenAI
 
 from src.core.config import Settings
+from src.services.turkish_text import normalize_turkish_text
 
 
 class LLMService:
@@ -28,8 +29,10 @@ class LLMService:
                 {
                     "role": "system",
                     "content": (
-                        "Turkce konusan bir cagri merkezi asistani gibi davran. "
-                        "Kisa, net, empatik ve aksiyon odakli cevap ver. "
+                        "Türkçe konuşan bir çağrı merkezi asistanı gibi davran. "
+                        "Kısa, net, empatik ve aksiyon odaklı cevap ver. "
+                        "Her zaman doğru Türkçe karakterler kullan: ç, ğ, ı, İ, ö, ş, ü. "
+                        "ASCII Türkçe yazımı kullanma. "
                         f"RAG baglami:\n{context}"
                     ),
                 },
@@ -41,12 +44,12 @@ class LLMService:
 
         async for event in stream:
             if event.type == "response.output_text.delta":
-                yield event.delta
+                yield normalize_turkish_text(event.delta)
 
     async def score_transcript(self, transcript: str, assistant_response: str) -> tuple[int, str]:
         if not self._client:
             score = 8 if len(assistant_response.split()) < 24 else 4
-            rationale = "Yerel fallback judge: yanitin kisaligi ve aksiyon odagi degerlendirildi."
+            rationale = "Yerel fallback judge: yanıtın kısalığı ve aksiyon odağı değerlendirildi."
             return score, rationale
 
         response = await self._client.responses.create(
@@ -55,7 +58,8 @@ class LLMService:
                 {
                     "role": "system",
                     "content": (
-                        "Bir Voice AI kalite hakemisin. Cevabi 1-10 arasi puanla. "
+                        "Bir Voice AI kalite hakemisin. Cevabı 1-10 arası puanla. "
+                        "Türkçe yazarken doğru karakterleri kullan. "
                         "JSON ciktisi ver: {\"score\": int, \"rationale\": str}"
                     ),
                 },
@@ -67,13 +71,12 @@ class LLMService:
             timeout=20.0,
         )
         payload = json.loads(response.output_text)
-        return int(payload["score"]), str(payload["rationale"])
+        return int(payload["score"]), normalize_turkish_text(str(payload["rationale"]))
 
     def _fallback_response(self, transcript: str) -> str:
         text = transcript.lower()
         if "kart" in text and "calin" in text:
-            return "Kartinizi guvenceye almak icin islemi baslattim. Simdi hizli dogrulama ile devam edecegim."
+            return "Kartınızı güvenceye almak için işlemi başlattım. Şimdi hızlı doğrulama ile devam edeceğim."
         if "acil" in text:
-            return "Durumu onceliklendiriyorum. Gerekli islemi hemen baslatiyorum."
-        return "Talebinizi isleme aldim. Kontrol edip en hizli sekilde devam edecegim."
-
+            return "Durumu önceliklendiriyorum. Gerekli işlemi hemen başlatıyorum."
+        return "Talebinizi işleme aldım. Kontrol edip en hızlı şekilde devam edeceğim."

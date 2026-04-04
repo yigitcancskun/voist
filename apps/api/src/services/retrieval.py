@@ -21,8 +21,7 @@ class RetrievalService:
         text = transcript.lower()
         snippets: list[str] = []
         if "kart" in text or "calin" in text:
-            snippets.append("Finansal risk durumlarinda once guvence sagla, sonra dogrulama iste.")
+            snippets.append("Finansal risk durumlarında önce güvence sağla, sonra doğrulama iste.")
         if "acil" in text:
             snippets.append("Yuksek aciliyet durumlarinda ilk cumle aksiyon odakli ve kisa olmali.")
         return RetrievalContext(snippets=snippets[: self.settings.rag_context_limit])
-

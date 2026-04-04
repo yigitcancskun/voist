@@ -1,15 +1,27 @@
 "use client";
 
+import { useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   AiFileIcon,
   CheckmarkCircle02Icon,
+  Delete02Icon,
+  PencilEdit02Icon,
   TaskDone01Icon,
 } from "@hugeicons/core-free-icons";
 
+import { SectionHelp } from "@/components/dashboard/section-help";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
   Table,
@@ -20,15 +32,37 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Textarea } from "@/components/ui/textarea";
 import { dashboardPillClassName } from "@/components/dashboard/pill-styles";
 import type { DpoCandidate } from "@/lib/types";
 
 type ApprovalQueueProps = {
   candidates: DpoCandidate[];
   onApprove: (candidateId: number) => Promise<void> | void;
+  onSave?: (candidateId: number, payload: { chosen: string; rejected: string }) => Promise<void> | void;
+  onDelete?: (candidateId: number) => Promise<void> | void;
 };
 
-export function ApprovalQueue({ candidates, onApprove }: ApprovalQueueProps) {
+export function ApprovalQueue({ candidates, onApprove, onSave, onDelete }: ApprovalQueueProps) {
+  const [editingCandidate, setEditingCandidate] = useState<DpoCandidate | null>(null);
+  const [draftChosen, setDraftChosen] = useState("");
+  const [draftRejected, setDraftRejected] = useState("");
+
+  function openEditor(candidate: DpoCandidate) {
+    setEditingCandidate(candidate);
+    setDraftChosen(candidate.chosen);
+    setDraftRejected(candidate.rejected);
+  }
+
+  async function saveEditor() {
+    if (!editingCandidate || !onSave) {
+      return;
+    }
+
+    await onSave(editingCandidate.id, { chosen: draftChosen, rejected: draftRejected });
+    setEditingCandidate(null);
+  }
+
   return (
     <Card className="border border-border/60 bg-card/80 shadow-sm backdrop-blur">
       <CardHeader className="gap-3">
@@ -38,6 +72,7 @@ export function ApprovalQueue({ candidates, onApprove }: ApprovalQueueProps) {
               <HugeiconsIcon icon={AiFileIcon} data-icon="inline-start" strokeWidth={1.8} />
               DPO approval queue
             </Badge>
+            <SectionHelp section="approvalQueue" />
           </div>
           <Badge variant={candidates.length ? "default" : "outline"} className={dashboardPillClassName()}>
             {candidates.length} pending
@@ -88,10 +123,24 @@ export function ApprovalQueue({ candidates, onApprove }: ApprovalQueueProps) {
                       </div>
                     </TableCell>
                     <TableCell className="text-right">
-                      <Button size="sm" className="rounded-full" onClick={() => onApprove(candidate.id)}>
-                        <HugeiconsIcon icon={CheckmarkCircle02Icon} data-icon="inline-start" strokeWidth={1.8} />
-                        Approve
-                      </Button>
+                      <div className="flex justify-end gap-2">
+                        {onDelete ? (
+                          <Button size="sm" variant="outline" className="rounded-full" onClick={() => onDelete(candidate.id)}>
+                            <HugeiconsIcon icon={Delete02Icon} data-icon="inline-start" strokeWidth={1.8} />
+                            Delete
+                          </Button>
+                        ) : null}
+                        {onSave ? (
+                          <Button size="sm" variant="outline" className="rounded-full" onClick={() => openEditor(candidate)}>
+                            <HugeiconsIcon icon={PencilEdit02Icon} data-icon="inline-start" strokeWidth={1.8} />
+                            Edit
+                          </Button>
+                        ) : null}
+                        <Button size="sm" className="rounded-full" onClick={() => onApprove(candidate.id)}>
+                          <HugeiconsIcon icon={CheckmarkCircle02Icon} data-icon="inline-start" strokeWidth={1.8} />
+                          Approve
+                        </Button>
+                      </div>
                     </TableCell>
                   </TableRow>
                 ))}
@@ -100,6 +149,30 @@ export function ApprovalQueue({ candidates, onApprove }: ApprovalQueueProps) {
           </ScrollArea>
         )}
       </CardContent>
+      <Dialog open={Boolean(editingCandidate)} onOpenChange={(open) => (!open ? setEditingCandidate(null) : null)}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>Edit DPO pair</DialogTitle>
+            <DialogDescription>Adjust the preferred and rejected answers before approval or export.</DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-4">
+            <label className="space-y-2">
+              <span className="text-sm font-medium text-foreground">Chosen</span>
+              <Textarea value={draftChosen} onChange={(event) => setDraftChosen(event.target.value)} className="min-h-36" />
+            </label>
+            <label className="space-y-2">
+              <span className="text-sm font-medium text-foreground">Rejected</span>
+              <Textarea value={draftRejected} onChange={(event) => setDraftRejected(event.target.value)} className="min-h-36" />
+            </label>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditingCandidate(null)}>
+              Cancel
+            </Button>
+            <Button onClick={saveEditor}>Save changes</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </Card>
   );
 }

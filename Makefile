@@ -22,4 +22,4 @@ test:
 	cd $(API_DIR) && uv run pytest
 
 producer:
-	python3 test_ws_producer.py
+	cd $(API_DIR) && uv run python ../../test_ws_producer.py

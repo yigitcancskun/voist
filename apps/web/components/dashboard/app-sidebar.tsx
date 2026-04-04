@@ -9,15 +9,9 @@ import {
   ArrowReloadHorizontalIcon,
   CheckmarkCircle02Icon,
 } from "@hugeicons/core-free-icons";
-
-import {
-  SidebarMenu,
-  SidebarMenuBadge,
-  SidebarMenuButton,
-  SidebarMenuItem,
-} from "@/components/ui/sidebar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { SectionHelp } from "@/components/dashboard/section-help";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import {
@@ -44,7 +38,7 @@ export function AppSidebar({
   onRefresh,
 }: AppSidebarProps) {
   return (
-    <aside className="hidden rounded-[2rem] border border-sidebar-border/80 bg-card/90 shadow-sm backdrop-blur md:flex md:flex-col">
+    <aside className="hidden min-h-[calc(100svh-7rem)] rounded-[2rem] border border-sidebar-border/80 bg-card/90 shadow-sm backdrop-blur md:flex md:flex-col">
       <div className="px-3 py-4">
         <div className="space-y-4 rounded-[1.5rem] border border-sidebar-border/80 bg-sidebar-accent/55 p-4">
           <div className="flex items-center justify-between">
@@ -64,7 +58,10 @@ export function AppSidebar({
             </Badge>
           </div>
           <div className="space-y-1">
-            <p className="text-lg font-semibold tracking-tight text-sidebar-foreground">Session rail</p>
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-lg font-semibold tracking-tight text-sidebar-foreground">Session rail</p>
+              <SectionHelp section="sessionRail" />
+            </div>
             <p className="text-sm leading-6 text-sidebar-foreground/70">
               Fast access to live sessions, state drift, and queue pressure.
             </p>
@@ -103,9 +100,9 @@ export function AppSidebar({
         </div>
       </div>
 
-      <div className="flex flex-col px-3 pb-4">
+      <div className="flex min-h-0 flex-1 flex-col px-3 pb-4">
         <div className="mb-3 px-1 text-sm font-medium text-sidebar-foreground/75">Active sessions</div>
-        <ScrollArea className="h-[16rem] pr-1">
+        <ScrollArea className="min-h-0 flex-1 pr-1">
           {sessions.length === 0 ? (
             <Empty className="border border-dashed border-sidebar-border/70 bg-sidebar-accent/20 p-8">
               <EmptyHeader>
@@ -119,30 +116,37 @@ export function AppSidebar({
               </EmptyHeader>
             </Empty>
           ) : (
-            <SidebarMenu>
+            <div className="space-y-2">
               {sessions.map((session) => {
                 const deltaPositive = session.latest_emotion_delta >= 0;
                 return (
-                  <SidebarMenuItem key={session.id}>
-                    <SidebarMenuButton
-                      isActive={session.id === selectedSessionId}
-                      tooltip={session.id}
-                      onClick={() => onSelectSession(session.id)}
-                    >
+                  <button
+                    key={session.id}
+                    type="button"
+                    className={`flex w-full items-center justify-between rounded-[1.35rem] border px-4 py-3 text-left transition ${
+                      session.id === selectedSessionId
+                        ? "border-primary/45 bg-primary/6 shadow-sm"
+                        : "border-sidebar-border/80 bg-background/65 hover:bg-background"
+                    }`}
+                    onClick={() => onSelectSession(session.id)}
+                  >
+                    <div className="flex min-w-0 items-center gap-3">
                       <HugeiconsIcon
                         icon={deltaPositive ? CheckmarkCircle02Icon : Activity02Icon}
                         strokeWidth={1.8}
                       />
-                      <span>{session.id.slice(0, 8)}</span>
-                    </SidebarMenuButton>
-                    <SidebarMenuBadge className={deltaPositive ? "text-chart-2" : "text-destructive"}>
+                      <span className="truncate text-sm font-medium text-sidebar-foreground">
+                        {session.id.slice(0, 8)}
+                      </span>
+                    </div>
+                    <span className={deltaPositive ? "text-chart-2" : "text-destructive"}>
                       {deltaPositive ? "+" : ""}
                       {session.latest_emotion_delta}
-                    </SidebarMenuBadge>
-                  </SidebarMenuItem>
+                    </span>
+                  </button>
                 );
               })}
-            </SidebarMenu>
+            </div>
           )}
         </ScrollArea>
       </div>

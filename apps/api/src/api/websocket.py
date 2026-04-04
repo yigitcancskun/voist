@@ -2,6 +2,7 @@ import asyncio
 import base64
 import logging
 from datetime import datetime
+from weakref import WeakSet
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -21,16 +22,25 @@ from src.schemas.session import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+active_sockets: WeakSet[WebSocket] = WeakSet()
 
 
 @router.websocket("/ws/live-session")
 async def live_session_socket(websocket: WebSocket) -> None:
     await websocket.accept()
+    active_sockets.add(websocket)
     container: ServiceContainer = websocket.app.state.container
     active_session_id: str | None = None
 
     async def publish(event: OutboundEvent) -> None:
-        await websocket.send_json(event.model_dump(mode="json"))
+        dead_sockets: list[WebSocket] = []
+        for socket in list(active_sockets):
+            try:
+                await socket.send_json(event.model_dump(mode="json"))
+            except Exception:
+                dead_sockets.append(socket)
+        for socket in dead_sockets:
+            active_sockets.discard(socket)
 
     async with container.session_factory() as db:
         try:
@@ -40,9 +50,11 @@ async def live_session_socket(websocket: WebSocket) -> None:
 
                 if message_type == "session.start":
                     payload = SessionStartEvent.model_validate(message)
-                    session = CallSession(id=payload.metadata.call_id)
-                    db.add(session)
-                    await db.flush()
+                    session = await db.get(CallSession, payload.metadata.call_id)
+                    if session is None:
+                        session = CallSession(id=payload.metadata.call_id)
+                        db.add(session)
+                        await db.flush()
                     active_session_id = session.id
                     logger.info("session.start call_id=%s", session.id)
                     await publish(
@@ -67,8 +79,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     )
                     session.emotion_score = analysis.updated_session_score
                     session.latest_emotion_delta = analysis.emotion_delta
-                    session.emotion_samples.append(
+                    db.add(
                         EmotionSample(
+                            session_id=session.id,
                             angry_probability=analysis.angry_probability,
                             calm_probability=analysis.calm_probability,
                             emotion_delta=analysis.emotion_delta,
@@ -142,7 +155,11 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     asyncio.create_task(_run_post_call_pipeline(container, session.id))
 
         except WebSocketDisconnect:
+            active_sockets.discard(websocket)
             return
+        except Exception:
+            active_sockets.discard(websocket)
+            raise
 
 
 async def _run_post_call_pipeline(container: ServiceContainer, session_id: str) -> None:

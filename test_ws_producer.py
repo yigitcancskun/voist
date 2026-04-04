@@ -3,6 +3,7 @@ import base64
 import contextlib
 import math
 import struct
+import uuid
 
 import websockets
 
@@ -29,9 +30,11 @@ async def listen(socket: websockets.WebSocketClientProtocol) -> None:
 
 async def main() -> None:
     audio_b64 = build_pcm_chunk()
+    call_id = f"sim_{uuid.uuid4().hex[:8]}"
+    print(f"[client] call_id={call_id}")
     async with websockets.connect(WS_URL, max_size=2**22) as socket:
         listener = asyncio.create_task(listen(socket))
-        await socket.send('{"event":"session.start","metadata":{"call_id":"sim_001"}}')
+        await socket.send(f'{{"event":"session.start","metadata":{{"call_id":"{call_id}"}}}}')
         await asyncio.sleep(0.1)
         await socket.send(f'{{"event":"audio.chunk","payload":{{"data":"{audio_b64}"}}}}')
         await asyncio.sleep(0.1)

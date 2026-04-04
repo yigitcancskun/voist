@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
 import "./globals.css";
+import { TopNavigation } from "@/components/dashboard/top-navigation";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 export const metadata: Metadata = {
@@ -17,7 +18,10 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="min-h-svh bg-background antialiased">
-        <TooltipProvider>{children}</TooltipProvider>
+        <TooltipProvider>
+          <TopNavigation />
+          <main className="mx-auto w-full max-w-[1600px] px-4 py-4 md:px-6">{children}</main>
+        </TooltipProvider>
       </body>
     </html>
   );

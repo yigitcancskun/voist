@@ -22,6 +22,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
+import { SectionHelp } from "@/components/dashboard/section-help";
 import {
   dashboardPillClassName,
   dashboardStatusPillClassName,
@@ -63,6 +64,7 @@ export function SessionWorkspace({
                 <HugeiconsIcon icon={AiChat02Icon} data-icon="inline-start" strokeWidth={1.8} />
                 Session workspace
               </Badge>
+              <SectionHelp section="liveWorkspace" />
               <Badge
                 variant={connectionState === "LIVE" ? "default" : "outline"}
                 className={dashboardStatusPillClassName(connectionState)}
@@ -101,7 +103,7 @@ export function SessionWorkspace({
                           </Badge>
                           <span className="text-xs text-muted-foreground">{turn.route ?? "n/a"}</span>
                         </div>
-                        <p className="mt-3 text-sm leading-7 text-foreground/90">{turn.content}</p>
+                        <p className="mt-3 whitespace-pre-wrap text-sm leading-7 text-foreground/90">{turn.content}</p>
                       </div>
                     ))}
                   </div>

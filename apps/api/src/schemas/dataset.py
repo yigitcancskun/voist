@@ -30,6 +30,12 @@ class DpoApproveResponse(BaseModel):
     approved_at: datetime
 
 
+class DpoCandidateUpdate(BaseModel):
+    prompt: str | None = None
+    chosen: str | None = None
+    rejected: str | None = None
+
+
 class ExportParams(BaseModel):
     start_date: datetime | None = Field(default=None)
     end_date: datetime | None = Field(default=None)

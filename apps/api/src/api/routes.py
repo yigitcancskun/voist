@@ -11,7 +11,7 @@ from src.core.container import ServiceContainer
 from src.models.call import CallSession
 from src.models.dataset import DpoCandidate
 from src.models.enums import SessionState
-from src.schemas.dataset import DpoApproveResponse, DpoCandidateRead, ExportParams
+from src.schemas.dataset import DpoApproveResponse, DpoCandidateRead, DpoCandidateUpdate, ExportParams
 from src.schemas.metrics import MetricsStatsResponse
 from src.schemas.session import SessionDetail, SessionSummary
 from src.schemas.settings import HandoffSettingsPatch, HandoffSettingsRead
@@ -76,6 +76,39 @@ async def approve_candidate(
     )
 
 
+@router.patch("/dataset/{candidate_id}", response_model=DpoCandidateRead)
+async def update_candidate(
+    candidate_id: int,
+    payload: DpoCandidateUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> DpoCandidateRead:
+    candidate = await db.get(DpoCandidate, candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    updates = payload.model_dump(exclude_none=True)
+    for field_name, value in updates.items():
+        setattr(candidate, field_name, value)
+
+    await db.flush()
+    await db.commit()
+    await db.refresh(candidate)
+    return DpoCandidateRead.model_validate(candidate)
+
+
+@router.delete("/dataset/{candidate_id}", status_code=204)
+async def delete_candidate(
+    candidate_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    candidate = await db.get(DpoCandidate, candidate_id)
+    if not candidate:
+        raise HTTPException(status_code=404, detail="Candidate not found")
+
+    await db.delete(candidate)
+    await db.commit()
+
+
 @router.get("/dataset/export")
 async def export_dataset(
     start_date: datetime | None = None,
@@ -91,6 +124,14 @@ async def export_dataset(
         await db.commit()
 
     return StreamingResponse(stream(), media_type="application/jsonl")
+
+
+@router.get("/settings/handoff", response_model=HandoffSettingsRead)
+async def get_handoff_settings(
+    container: ServiceContainer = Depends(get_container),
+) -> HandoffSettingsRead:
+    snapshot = container.settings_cache.get_handoff()
+    return HandoffSettingsRead(**snapshot.__dict__)
 
 
 @router.patch("/settings/handoff", response_model=HandoffSettingsRead)

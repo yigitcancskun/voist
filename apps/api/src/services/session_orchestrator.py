@@ -38,8 +38,8 @@ class SessionOrchestrator:
         stt_confidence: float | None,
         publish: EventPublisher,
     ) -> None:
-        session.turns.append(
-            CallTurn(role=TurnRole.USER, content=transcript, stt_confidence=stt_confidence, route="stt")
+        db.add(
+            CallTurn(session_id=session.id, role=TurnRole.USER, content=transcript, stt_confidence=stt_confidence, route="stt")
         )
         decision = self.handoff_service.evaluate(session, stt_confidence)
         if decision.triggered:
@@ -62,8 +62,9 @@ class SessionOrchestrator:
                 await self._trigger_handoff(db, session, decision.reason or "LLM timeout", publish)
         except Exception as exc:
             session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
-            session.system_events.append(
+            db.add(
                 SystemEvent(
+                    session_id=session.id,
                     event_type=EventType.ERROR,
                     payload={"error": str(exc)},
                 )
@@ -89,9 +90,10 @@ class SessionOrchestrator:
         latency_ms = (time.perf_counter() - started) * 1000
         session.avg_prefix_latency_ms = latency_ms
         logger.info("relay.prefix_done call_id=%s latency_ms=%.2f", session.id, latency_ms)
-        session.turns.append(CallTurn(role=TurnRole.PREFIX, content=utterance.text, route="prefix"))
-        session.system_events.append(
+        db.add(CallTurn(session_id=session.id, role=TurnRole.PREFIX, content=utterance.text, route="prefix"))
+        db.add(
             SystemEvent(
+                session_id=session.id,
                 event_type=EventType.LATENCY,
                 payload={"route": "prefix"},
                 latency_ms=latency_ms,
@@ -130,9 +132,10 @@ class SessionOrchestrator:
         total_latency_ms = (time.perf_counter() - started) * 1000
         session.total_latency_ms = total_latency_ms
         logger.info("relay.main_done call_id=%s total_latency_ms=%.2f", session.id, total_latency_ms)
-        session.turns.append(CallTurn(role=TurnRole.ASSISTANT, content=utterance.text, route="main"))
-        session.system_events.append(
+        db.add(CallTurn(session_id=session.id, role=TurnRole.ASSISTANT, content=utterance.text, route="main"))
+        db.add(
             SystemEvent(
+                session_id=session.id,
                 event_type=EventType.TOKEN,
                 payload={"route": "main", "response": response_text},
                 latency_ms=total_latency_ms,
@@ -148,9 +151,16 @@ class SessionOrchestrator:
     ) -> None:
         session.state = SessionState.HANDOFF_TRIGGERED
         session.handoff_reason = reason
-        session.turns.append(CallTurn(role=TurnRole.HANDOFF, content="Canli temsilciye aktarim baslatildi.", route="handoff"))
-        session.system_events.append(
-            SystemEvent(event_type=EventType.HANDOFF, payload={"reason": reason})
+        db.add(
+            CallTurn(
+                session_id=session.id,
+                role=TurnRole.HANDOFF,
+                content="Canlı temsilciye aktarım başlatıldı.",
+                route="handoff",
+            )
+        )
+        db.add(
+            SystemEvent(session_id=session.id, event_type=EventType.HANDOFF, payload={"reason": reason})
         )
         await publish(
             OutboundEvent(
@@ -167,5 +177,5 @@ class SessionOrchestrator:
         if "yardim" in text:
             return "Tabii, durumu inceliyorum."
         if "kart" in text:
-            return "Kart islemini kontrol ediyorum."
+            return "Kart işlemini kontrol ediyorum."
         return "Talebinizi kontrol ediyorum."

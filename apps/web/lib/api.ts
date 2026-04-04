@@ -1,6 +1,8 @@
 import {
   DpoCandidate,
   DpoApproveResponse,
+  DpoCandidateUpdate,
+  HandoffSettings,
   MetricsStats,
   SessionDetail,
   SessionSummary,
@@ -55,4 +57,80 @@ export async function approveCandidate(candidateId: number): Promise<DpoApproveR
   } catch {
     return null;
   }
+}
+
+export async function updateCandidate(
+  candidateId: number,
+  payload: DpoCandidateUpdate,
+): Promise<DpoCandidate | null> {
+  try {
+    const response = await fetch(`${API_BASE}/api/dataset/${candidateId}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return (await response.json()) as DpoCandidate;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteCandidate(candidateId: number): Promise<boolean> {
+  try {
+    const response = await fetch(`${API_BASE}/api/dataset/${candidateId}`, {
+      method: "DELETE",
+    });
+
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function getHandoffSettings(): Promise<HandoffSettings | null> {
+  try {
+    return await fetchJson<HandoffSettings>("/api/settings/handoff");
+  } catch {
+    return null;
+  }
+}
+
+export async function updateHandoffSettings(
+  payload: Partial<HandoffSettings>,
+): Promise<HandoffSettings | null> {
+  try {
+    const response = await fetch(`${API_BASE}/api/settings/handoff`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return (await response.json()) as HandoffSettings;
+  } catch {
+    return null;
+  }
+}
+
+export function getDatasetExportUrl(startDate?: string, endDate?: string): string {
+  const url = new URL(`${API_BASE}/api/dataset/export`);
+  if (startDate) {
+    url.searchParams.set("start_date", startDate);
+  }
+  if (endDate) {
+    url.searchParams.set("end_date", endDate);
+  }
+  return url.toString();
 }

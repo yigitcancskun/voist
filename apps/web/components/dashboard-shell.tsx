@@ -10,7 +10,6 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { AppSidebar } from "@/components/dashboard/app-sidebar";
 import { ApprovalQueue } from "@/components/dashboard/approval-queue";
 import { KpiStrip } from "@/components/dashboard/kpi-strip";
-import { dashboardPillClassName } from "@/components/dashboard/pill-styles";
 import { SessionInspector } from "@/components/dashboard/session-inspector";
 import { SessionWorkspace } from "@/components/dashboard/session-workspace";
 import type {
@@ -112,17 +111,13 @@ export function DashboardShell({
   }
 
   async function refreshSessionList() {
-    try {
-      const response = await fetch(`${API_BASE}/api/sessions/live`, { cache: "no-store" });
-      if (!response.ok) {
-        return;
-      }
-
-      const nextSessions = (await response.json()) as SessionSummary[];
-      setSessions(nextSessions);
-    } catch {
+    const response = await fetch(`${API_BASE}/api/sessions/live`, { cache: "no-store" });
+    if (!response.ok) {
       return;
     }
+
+    const nextSessions = (await response.json()) as SessionSummary[];
+    setSessions(nextSessions);
   }
 
   async function handleApprove(candidateId: number) {
@@ -137,7 +132,7 @@ export function DashboardShell({
 
   return (
     <div
-      className="grid min-h-svh w-full gap-4 p-4 md:p-6 xl:grid-cols-[var(--sidebar-width)_minmax(0,1fr)]"
+      className="flex min-h-svh w-full"
       style={
         {
           "--sidebar-width": "clamp(22rem, 29vw, 30rem)",
@@ -152,59 +147,60 @@ export function DashboardShell({
         selectedSessionId={selectedSessionId}
         sessions={sessions}
       />
-      <motion.header
-        initial={{ opacity: 0, y: 10 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.35 }}
-        className="relative rounded-[2rem] border border-border/80 bg-card/90 px-6 py-5 shadow-sm backdrop-blur"
-      >
-        <div className="absolute inset-x-0 top-0 h-40 bg-[radial-gradient(circle_at_top,_hsl(var(--primary)/0.10),_transparent_55%)]" />
-        <div className="relative flex flex-col gap-4">
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline" className={dashboardPillClassName()}>
-                <HugeiconsIcon icon={AiBrainIcon} data-icon="inline-start" strokeWidth={1.8} />
-                voist
-              </Badge>
+      <main className="min-w-0 flex-1 bg-transparent">
+        <div className="relative flex min-h-svh flex-col">
+          <div className="absolute inset-x-0 top-0 h-40 bg-[radial-gradient(circle_at_top,_hsl(var(--primary)/0.10),_transparent_55%)]" />
+          <div className="relative flex flex-1 flex-col gap-4 p-4 md:p-6">
+            <motion.header
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.35 }}
+              className="rounded-[2rem] border border-border/80 bg-card/90 px-6 py-5 shadow-sm backdrop-blur"
+            >
+              <div className="flex flex-col gap-4">
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="outline" className="h-9 rounded-full px-4 text-sm font-semibold">
+                      <HugeiconsIcon icon={AiBrainIcon} data-icon="inline-start" strokeWidth={1.8} />
+                      voist
+                    </Badge>
+                  </div>
+                  <div className="space-y-2">
+                    <h1 className="max-w-3xl text-3xl font-semibold tracking-tight text-foreground md:text-4xl">
+                      voist
+                    </h1>
+                    <p className="max-w-2xl text-sm leading-6 text-muted-foreground">
+                      
+                    </p>
+                  </div>
+                </div>
+
+                {connectionState === "OFFLINE" ? (
+                  <Alert className="border-border/80 bg-background/70 px-4 py-3">
+                    <HugeiconsIcon icon={Alert02Icon} strokeWidth={1.8} />
+                    <AlertTitle>WebSocket stream unavailable</AlertTitle>
+                    <AlertDescription>
+                      The live backend stream is offline. Token output and emotion telemetry are paused.
+                    </AlertDescription>
+                  </Alert>
+                ) : null}
+              </div>
+            </motion.header>
+
+            <KpiStrip metrics={metrics} />
+
+            <div className="grid flex-1 gap-4 xl:grid-cols-[minmax(0,1fr)_25rem]">
+              <SessionWorkspace
+                connectionState={connectionState}
+                detail={detail}
+                emotionTrail={emotionTrail}
+                streamTokens={streamTokens}
+              />
+              <div className="grid gap-4">
+                <SessionInspector detail={detail} metrics={metrics} />
+                <ApprovalQueue candidates={candidates} onApprove={handleApprove} />
+              </div>
             </div>
-            <div className="space-y-2">
-              <h1 className="max-w-4xl text-3xl font-semibold tracking-tight text-foreground md:text-4xl">
-                Voice QA, handoff, and DPO review in one operator workspace.
-              </h1>
-              <p className="max-w-3xl text-sm leading-6 text-muted-foreground">
-                Monitor live sessions, streamed tokens, emotion shifts, and approval workload without
-                fragmenting the operating surface.
-              </p>
-            </div>
-          </div>
-
-          {connectionState === "OFFLINE" ? (
-            <Alert className="border-border/80 bg-background/70 px-4 py-3">
-              <HugeiconsIcon icon={Alert02Icon} strokeWidth={1.8} />
-              <AlertTitle>WebSocket stream unavailable</AlertTitle>
-              <AlertDescription>
-                The live backend stream is offline. Token output and emotion telemetry are paused.
-              </AlertDescription>
-            </Alert>
-          ) : null}
-        </div>
-      </motion.header>
-
-      <div className="xl:col-span-2">
-        <KpiStrip metrics={metrics} />
-      </div>
-
-      <main className="min-w-0 xl:col-span-2">
-        <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_25rem]">
-          <SessionWorkspace
-            connectionState={connectionState}
-            detail={detail}
-            emotionTrail={emotionTrail}
-            streamTokens={streamTokens}
-          />
-          <div className="grid gap-4">
-            <SessionInspector detail={detail} metrics={metrics} />
-            <ApprovalQueue candidates={candidates} onApprove={handleApprove} />
           </div>
         </div>
       </main>

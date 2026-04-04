@@ -1,4 +1,5 @@
 import logging
+from dataclasses import asdict
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -37,7 +38,7 @@ class JudgeService:
             score=score,
             rationale=rationale,
             balanced_accuracy=summary.score if summary else None,
-            variance_summary=summary.__dict__ if summary else None,
+            variance_summary=asdict(summary) if summary else None,
         )
         db.add(evaluation)
         session.state = SessionState.JUDGING
