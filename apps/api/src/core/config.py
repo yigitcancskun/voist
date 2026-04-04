@@ -21,11 +21,23 @@ class Settings(BaseSettings):
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-5.4-mini"
     judge_model: str = "gpt-5.4"
+    agent_profile: str = "turkish_banking"
+    agent_display_name: str = "Turkish Banking Agent"
+    agent_bank_name: str = "Demo Bank"
 
     database_url: str = Field(
         default="postgresql+asyncpg://postgres:postgres@localhost:5432/big_brother",
         validation_alias=AliasChoices("DATABASE_URL"),
     )
+
+    provider_api_key: str | None = Field(default=None, validation_alias=AliasChoices("PROVIDER_API_KEY"))
+    provider_tts_url: str = "https://tts.example.com/synthesize"
+    provider_stt_url: str = "https://stt.example.com/transcribe"
+    provider_tts_model_id: str = "00000000-0000-0000-0000-000000000001"
+    provider_tts_avaz2_model_id: str = "00000000-0000-0000-0000-000000000002"
+    provider_tts_speaker_id: int = 0
+    provider_tts_diffusion_steps: int = 5
+    provider_tts_embedding_scale: float = 1.0
 
     emotion_model_id: str = "SeaBenSea/hubert-large-turkish-speech-emotion-recognition"
     emotion_weight: int = 20

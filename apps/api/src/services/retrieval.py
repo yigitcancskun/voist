@@ -23,5 +23,9 @@ class RetrievalService:
         if "kart" in text or "calin" in text:
             snippets.append("Finansal risk durumlarında önce güvence sağla, sonra doğrulama iste.")
         if "acil" in text:
-            snippets.append("Yuksek aciliyet durumlarinda ilk cumle aksiyon odakli ve kisa olmali.")
+            snippets.append("Yüksek aciliyet durumlarında ilk cümle aksiyon odaklı ve kısa olmalı.")
+        if any(keyword in text for keyword in ("kart", "hesap", "havale", "eft", "şifre", "sifre", "işlem", "islem")):
+            snippets.append("Bankacılık akışında güvenlik, işlem durumu ve müşteri güveni önceliklidir.")
+        if any(keyword in text for keyword in ("çalındı", "calindi", "şüpheli", "supheli", "dolandırıcılık", "dolandiricilik")):
+            snippets.append("Dolandırıcılık veya kart riski çağrılarında ilk adım koruma veya blokaj sürecini başlatmaktır.")
         return RetrievalContext(snippets=snippets[: self.settings.rag_context_limit])

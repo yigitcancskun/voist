@@ -15,30 +15,52 @@ class HandoffService:
     def __init__(self, settings_cache: RuntimeSettingsCache) -> None:
         self.settings_cache = settings_cache
 
-    def evaluate(self, session: CallSession, stt_confidence: float | None) -> HandoffDecision:
-        config = self.settings_cache.get_handoff()
-        latest_emotion_delta = session.latest_emotion_delta or 0
-        consecutive_system_errors = session.consecutive_system_errors or 0
-        low_confidence_stt_count = session.low_confidence_stt_count or 0
-        negative_emotion = max(0, -latest_emotion_delta)
-        low_confidence_component = 0.0
+    def evaluate(
+        self,
+        session: CallSession,
+        stt_confidence: float | None,
+        transcript: str | None = None,
+    ) -> HandoffDecision:
+        emotion_score = max(0, min(100, int(session.emotion_score or 50)))
+        consecutive_system_errors = max(0, session.consecutive_system_errors or 0)
+        emotion_risk = 100 - emotion_score
+        stt_risk = 100 * (1 - stt_confidence) if stt_confidence is not None else 0.0
+        error_risk = consecutive_system_errors * 25
+        intent_severity = self._intent_severity(transcript)
+        risk_score = (
+            (0.4 * emotion_risk)
+            + (0.3 * stt_risk)
+            + (0.3 * error_risk)
+        ) * intent_severity
+
         reasons: list[str] = []
-
-        if stt_confidence is not None and stt_confidence < 1.0:
-            session.low_confidence_stt_count = low_confidence_stt_count + 1
-            low_confidence_component = (1.0 - stt_confidence) * 100 * config.stt_confidence_weight
-            if low_confidence_component:
-                reasons.append("Dusuk STT guveni")
-
-        if negative_emotion:
-            reasons.append("Negatif duygu trendi")
-        if consecutive_system_errors >= config.max_sequential_errors:
+        if emotion_risk > 35:
+            reasons.append("Yuksek duygu riski")
+        if stt_risk > 25:
+            reasons.append("Dusuk STT guveni")
+        if error_risk >= 25:
             reasons.append("Ardisik sistem hatalari")
+        if intent_severity > 1.0:
+            reasons.append("Kritik fraud niyeti")
 
-        risk_score = negative_emotion + low_confidence_component
-        if consecutive_system_errors >= config.max_sequential_errors:
-            risk_score = max(risk_score, float(config.emotion_delta_threshold))
-
-        if risk_score >= config.emotion_delta_threshold:
-            return HandoffDecision(True, risk_score, ", ".join(reasons) or "Dinamik esik asildi")
+        if risk_score >= 75:
+            return HandoffDecision(True, risk_score, ", ".join(reasons) or "Risk skoru esigi asildi")
         return HandoffDecision(False, risk_score)
+
+    def _intent_severity(self, transcript: str | None) -> float:
+        if not transcript:
+            return 1.0
+        text = transcript.lower()
+        critical_keywords = (
+            "fraud",
+            "dolandir",
+            "supheli",
+            "şüpheli",
+            "calindi",
+            "çalındı",
+            "çalıntı",
+            "çalinti",
+            "kartim calindi",
+            "kartım çalındı",
+        )
+        return 1.5 if any(keyword in text for keyword in critical_keywords) else 1.0

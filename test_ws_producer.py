@@ -40,6 +40,8 @@ async def main() -> None:
         await asyncio.sleep(0.1)
         await socket.send('{"event":"transcript.partial","payload":{"text":"Kredi kartim"}}')
         await asyncio.sleep(0.1)
+        await socket.send('{"event":"transcript.partial","payload":{"text":"Kredi kartim calindi"}}')
+        await asyncio.sleep(0.1)
         await socket.send(
             '{"event":"transcript.final","payload":{"text":"Kredi kartim calindi, acil iptal edin!"}}'
         )

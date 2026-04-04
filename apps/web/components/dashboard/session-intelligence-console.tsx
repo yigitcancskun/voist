@@ -3,6 +3,7 @@ import { RouteHeader } from "@/components/dashboard/route-header"
 import { SectionHelp } from "@/components/dashboard/section-help"
 import { SessionInspector } from "@/components/dashboard/session-inspector"
 import { HandoffSettingsPanel } from "@/components/dashboard/handoff-settings-panel"
+import { AGENT_BANK_NAME, AGENT_DISPLAY_NAME } from "@/lib/agent"
 import type { HandoffSettings, MetricsStats, SessionDetail } from "@/lib/types"
 
 export function SessionIntelligenceConsole({
@@ -19,7 +20,7 @@ export function SessionIntelligenceConsole({
       <RouteHeader
         eyebrow="Session Intelligence"
         title="Read quality, escalation pressure, and runtime decision context."
-        description="Separate analytical telemetry from the live operator stream. This route is for KPI reading, inspection, and handoff threshold tuning."
+        description={`Separate analytical telemetry from the live operator stream. This route is for KPI reading, inspection, and ${AGENT_BANK_NAME} handoff threshold tuning for ${AGENT_DISPLAY_NAME}.`}
         actions={<HandoffSettingsPanel initialSettings={settings} />}
       />
       <section className="space-y-3 rounded-[2rem] border border-border/70 bg-card/70 p-5 shadow-sm">

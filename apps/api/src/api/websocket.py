@@ -23,6 +23,7 @@ from src.schemas.session import (
 router = APIRouter()
 logger = logging.getLogger(__name__)
 active_sockets: WeakSet[WebSocket] = WeakSet()
+audio_buffers: dict[str, bytearray] = {}
 
 
 @router.websocket("/ws/live-session")
@@ -56,6 +57,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         db.add(session)
                         await db.flush()
                     active_session_id = session.id
+                    audio_buffers[session.id] = bytearray()
                     logger.info("session.start call_id=%s", session.id)
                     await publish(
                         OutboundEvent(
@@ -72,6 +74,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     if not session:
                         continue
                     audio_bytes = base64.b64decode(payload.payload.data)
+                    audio_buffers.setdefault(session.id, bytearray()).extend(audio_bytes)
                     analysis = container.emotion_analyzer.analyze_audio_bytes(
                         audio_bytes=audio_bytes,
                         session_score=session.emotion_score,
@@ -100,6 +103,22 @@ async def live_session_socket(websocket: WebSocket) -> None:
                             },
                         )
                     )
+                    decision = container.handoff_service.evaluate(session, stt_confidence=None)
+                    if decision.triggered:
+                        container.orchestrator.cancel_main_route(session.id)
+                        await container.orchestrator._trigger_handoff(
+                            db,
+                            session,
+                            decision.reason or "Risk skoru esigi asildi",
+                            publish,
+                        )
+                        await publish(
+                            OutboundEvent(
+                                type="session.state",
+                                session_id=session.id,
+                                payload={"state": session.state},
+                            )
+                        )
                     await db.commit()
 
                 elif message_type == "transcript.partial" and active_session_id:
@@ -108,7 +127,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         OutboundEvent(
                             type="transcript.partial",
                             session_id=active_session_id,
-                            payload={"content": payload.payload.text},
+                            payload={"text": payload.payload.text},
                         )
                     )
 
@@ -117,7 +136,11 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     session = await db.get(CallSession, active_session_id)
                     if not session:
                         continue
-                    segment = await container.stt_adapter.validate_segment(payload.payload.text, None)
+                    final_text = payload.payload.text.strip()
+                    if not final_text and active_session_id in audio_buffers:
+                        transcribed = await container.stt_adapter.transcribe_audio(bytes(audio_buffers[active_session_id]))
+                        final_text = transcribed.text
+                    segment = await container.stt_adapter.validate_segment(final_text, None)
                     logger.info("transcript.final call_id=%s text=%s", session.id, segment.text)
                     await container.orchestrator.handle_transcript_final(
                         db=db,
@@ -152,13 +175,18 @@ async def live_session_socket(websocket: WebSocket) -> None:
                             payload={"state": session.state},
                         )
                     )
+                    audio_buffers.pop(session.id, None)
                     asyncio.create_task(_run_post_call_pipeline(container, session.id))
 
         except WebSocketDisconnect:
             active_sockets.discard(websocket)
+            if active_session_id:
+                audio_buffers.pop(active_session_id, None)
             return
         except Exception:
             active_sockets.discard(websocket)
+            if active_session_id:
+                audio_buffers.pop(active_session_id, None)
             raise
 
 

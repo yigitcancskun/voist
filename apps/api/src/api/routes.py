@@ -1,3 +1,4 @@
+from dataclasses import asdict
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -68,6 +69,13 @@ async def approve_candidate(
     candidate = await container.dpo_builder.approve(db, candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
+    operator_label = 0 if bool(candidate.record_metadata.get("operator_edited")) else 1
+    await container.metrics_service.record_operator_review(
+        db,
+        candidate=candidate,
+        action="approve",
+        operator_label=operator_label,
+    )
     await db.commit()
     return DpoApproveResponse(
         candidate_id=candidate.id,
@@ -81,6 +89,7 @@ async def update_candidate(
     candidate_id: int,
     payload: DpoCandidateUpdate,
     db: AsyncSession = Depends(get_db),
+    container: ServiceContainer = Depends(get_container),
 ) -> DpoCandidateRead:
     candidate = await db.get(DpoCandidate, candidate_id)
     if not candidate:
@@ -89,6 +98,18 @@ async def update_candidate(
     updates = payload.model_dump(exclude_none=True)
     for field_name, value in updates.items():
         setattr(candidate, field_name, value)
+    candidate.record_metadata = {
+        **candidate.record_metadata,
+        "operator_edited": True,
+        "operator_review_action": "edit",
+    }
+
+    await container.metrics_service.record_operator_review(
+        db,
+        candidate=candidate,
+        action="edit",
+        operator_label=0,
+    )
 
     await db.flush()
     await db.commit()
@@ -100,13 +121,29 @@ async def update_candidate(
 async def delete_candidate(
     candidate_id: int,
     db: AsyncSession = Depends(get_db),
+    container: ServiceContainer = Depends(get_container),
 ) -> None:
     candidate = await db.get(DpoCandidate, candidate_id)
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
 
+    await container.metrics_service.record_operator_review(
+        db,
+        candidate=candidate,
+        action="delete",
+        operator_label=0,
+    )
     await db.delete(candidate)
     await db.commit()
+
+
+@router.get("/stats", response_model=MetricsStatsResponse)
+async def stats_alias(
+    db: AsyncSession = Depends(get_db),
+    container: ServiceContainer = Depends(get_container),
+) -> MetricsStatsResponse:
+    stats = await container.metrics_service.aggregate_stats(db)
+    return MetricsStatsResponse(**stats)
 
 
 @router.get("/dataset/export")
@@ -131,7 +168,7 @@ async def get_handoff_settings(
     container: ServiceContainer = Depends(get_container),
 ) -> HandoffSettingsRead:
     snapshot = container.settings_cache.get_handoff()
-    return HandoffSettingsRead(**snapshot.__dict__)
+    return HandoffSettingsRead(**asdict(snapshot))
 
 
 @router.patch("/settings/handoff", response_model=HandoffSettingsRead)
@@ -142,4 +179,4 @@ async def patch_handoff_settings(
 ) -> HandoffSettingsRead:
     snapshot = await container.settings_cache.update_handoff(db, payload)
     await db.commit()
-    return HandoffSettingsRead(**snapshot.__dict__)
+    return HandoffSettingsRead(**asdict(snapshot))

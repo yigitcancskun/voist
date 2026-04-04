@@ -41,7 +41,7 @@ export function DashboardShell({
   const [sessions, setSessions] = useState(initialSessions);
   const [detail, setDetail] = useState(initialDetail);
   const [candidates, setCandidates] = useState(initialCandidates);
-  const [streamTokens, setStreamTokens] = useState<string[]>([]);
+  const [streamTokens, setStreamTokens] = useState("");
   const [emotionTrail, setEmotionTrail] = useState<number[]>(() => [50, 52, 51, 56, 54, 58]);
   const [connectionState, setConnectionState] = useState<"LIVE" | "OFFLINE">("OFFLINE");
 
@@ -62,8 +62,8 @@ export function DashboardShell({
       const incoming = JSON.parse(event.data) as SocketEvent;
 
       if (incoming.type === "llm.token") {
-        const token = String(incoming.payload.token ?? "");
-        setStreamTokens((current) => [...current.slice(-24), token]);
+        const token = String(incoming.payload.text ?? incoming.payload.token ?? "");
+        setStreamTokens((current) => `${current}${token}`);
       }
 
       if (incoming.type === "emotion.update") {
@@ -141,6 +141,7 @@ export function DashboardShell({
     >
       <AppSidebar
         connectionState={connectionState}
+        onNewSession={() => {}}
         onRefresh={refreshSessionList}
         onSelectSession={selectSession}
         queueCount={candidates.length}
@@ -191,10 +192,22 @@ export function DashboardShell({
 
             <div className="grid flex-1 gap-4 xl:grid-cols-[minmax(0,1fr)_25rem]">
               <SessionWorkspace
+                canSendMessage={false}
+                composerValue=""
                 connectionState={connectionState}
-                detail={detail}
+                onComposerChange={() => {}}
+                onSendMessage={() => {}}
+                session={detail?.session ?? null}
+                turns={
+                  detail?.turns.map((turn, index) => ({
+                    ...turn,
+                    id: `${turn.created_at}-${index}`,
+                    status: "final" as const,
+                  })) ?? []
+                }
+                partialTranscript={null}
+                tokenStream={streamTokens}
                 emotionTrail={emotionTrail}
-                streamTokens={streamTokens}
               />
               <div className="grid gap-4">
                 <SessionInspector detail={detail} metrics={metrics} />

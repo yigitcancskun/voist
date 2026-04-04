@@ -1,11 +1,11 @@
-from src.core.config import Settings
 from src.models.call import CallSession
 from src.services.handoff import HandoffService
 from src.services.runtime_settings import HandoffSettingsSnapshot, RuntimeSettingsCache
+from src.core.config import Settings
 
 
-def test_handoff_triggers_on_negative_delta_and_low_confidence():
-    session = CallSession(latest_emotion_delta=-4, consecutive_system_errors=1)
+def test_handoff_triggers_when_weighted_risk_crosses_threshold():
+    session = CallSession(emotion_score=20, consecutive_system_errors=1)
     cache = RuntimeSettingsCache(Settings())
     cache.set_handoff(HandoffSettingsSnapshot(
         stt_confidence_weight=0.3,
@@ -14,7 +14,24 @@ def test_handoff_triggers_on_negative_delta_and_low_confidence():
     ))
     service = HandoffService(cache)
 
-    decision = service.evaluate(session, 0.4)
+    decision = service.evaluate(session, 0.4, "Kartım çalındı, acil yardım edin")
 
     assert decision.triggered is True
-    assert "Dusuk STT guveni" in decision.reason
+    assert decision.risk_score >= 75
+    assert "Kritik fraud niyeti" in decision.reason
+
+
+def test_handoff_stays_open_below_threshold_for_standard_intent():
+    session = CallSession(emotion_score=68, consecutive_system_errors=0)
+    cache = RuntimeSettingsCache(Settings())
+    cache.set_handoff(HandoffSettingsSnapshot(
+        stt_confidence_weight=0.3,
+        emotion_delta_threshold=15,
+        max_sequential_errors=2,
+    ))
+    service = HandoffService(cache)
+
+    decision = service.evaluate(session, 0.92, "Mobil bankacılığa giremiyorum")
+
+    assert decision.triggered is False
+    assert decision.risk_score < 75

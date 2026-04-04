@@ -22,6 +22,11 @@ export type Turn = {
   created_at: string;
 };
 
+export type LiveWorkspaceTurn = Turn & {
+  id: string;
+  status?: "partial" | "streaming" | "final";
+};
+
 export type SessionDetail = {
   session: SessionSummary;
   turns: Turn[];

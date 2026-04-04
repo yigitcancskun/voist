@@ -29,6 +29,7 @@ class SessionOrchestrator:
         self.retrieval_service = retrieval_service
         self.tts_service = tts_service
         self.handoff_service = handoff_service
+        self._active_main_tasks: dict[str, asyncio.Task[None]] = {}
 
     async def handle_transcript_final(
         self,
@@ -38,10 +39,17 @@ class SessionOrchestrator:
         stt_confidence: float | None,
         publish: EventPublisher,
     ) -> None:
+        await publish(
+            OutboundEvent(
+                type="transcript.final",
+                session_id=session.id,
+                payload={"text": transcript, "role": TurnRole.USER.value, "route": "stt"},
+            )
+        )
         db.add(
             CallTurn(session_id=session.id, role=TurnRole.USER, content=transcript, stt_confidence=stt_confidence, route="stt")
         )
-        decision = self.handoff_service.evaluate(session, stt_confidence)
+        decision = self.handoff_service.evaluate(session, stt_confidence, transcript)
         if decision.triggered:
             await self._trigger_handoff(db, session, decision.reason or "handoff", publish)
             await db.flush()
@@ -53,9 +61,12 @@ class SessionOrchestrator:
 
         try:
             await asyncio.gather(prefix_task, main_task)
+        except asyncio.CancelledError:
+            if session.state != SessionState.HANDOFF_TRIGGERED:
+                raise
         except TimeoutError:
             session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
-            decision = self.handoff_service.evaluate(session, stt_confidence)
+            decision = self.handoff_service.evaluate(session, stt_confidence, transcript)
             if decision.triggered:
                 if not main_task.done():
                     main_task.cancel()
@@ -69,12 +80,13 @@ class SessionOrchestrator:
                     payload={"error": str(exc)},
                 )
             )
-            decision = self.handoff_service.evaluate(session, stt_confidence)
+            decision = self.handoff_service.evaluate(session, stt_confidence, transcript)
             if decision.triggered:
                 await self._trigger_handoff(db, session, decision.reason or "Sistem hatasi", publish)
             else:
                 raise
         finally:
+            self._active_main_tasks.pop(session.id, None)
             await db.flush()
 
     async def _run_prefix_route(
@@ -103,7 +115,12 @@ class SessionOrchestrator:
             OutboundEvent(
                 type="prefix.response",
                 session_id=session.id,
-                payload={"text": utterance.text, "latency_ms": latency_ms},
+                payload={
+                    "text": utterance.text,
+                    "latency_ms": latency_ms,
+                    "role": TurnRole.PREFIX.value,
+                    "route": "prefix",
+                },
             )
         )
 
@@ -114,6 +131,7 @@ class SessionOrchestrator:
         transcript: str,
         publish: EventPublisher,
     ) -> None:
+        self._active_main_tasks[session.id] = asyncio.current_task()  # type: ignore[assignment]
         started = time.perf_counter()
         context = await self.retrieval_service.fetch_context(transcript)
         buffer: list[str] = []
@@ -124,7 +142,7 @@ class SessionOrchestrator:
                 session.avg_main_latency_ms = first_token_ms
             buffer.append(token)
             await publish(
-                OutboundEvent(type="llm.token", session_id=session.id, payload={"token": token})
+                OutboundEvent(type="llm.token", session_id=session.id, payload={"text": token, "token": token})
             )
 
         response_text = "".join(buffer).strip()
@@ -137,10 +155,24 @@ class SessionOrchestrator:
             SystemEvent(
                 session_id=session.id,
                 event_type=EventType.TOKEN,
-                payload={"route": "main", "response": response_text},
-                latency_ms=total_latency_ms,
+                payload={"route": "main", "response": response_text, "total_latency_ms": total_latency_ms},
+                latency_ms=first_token_ms,
             )
         )
+        await publish(
+            OutboundEvent(
+                type="main.response",
+                session_id=session.id,
+                payload={
+                    "text": utterance.text,
+                    "latency_ms": first_token_ms,
+                    "total_latency_ms": total_latency_ms,
+                    "role": TurnRole.ASSISTANT.value,
+                    "route": "main",
+                },
+            )
+        )
+        self._active_main_tasks.pop(session.id, None)
 
     async def _trigger_handoff(
         self,
@@ -149,6 +181,8 @@ class SessionOrchestrator:
         reason: str,
         publish: EventPublisher,
     ) -> None:
+        if session.state == SessionState.HANDOFF_TRIGGERED:
+            return
         session.state = SessionState.HANDOFF_TRIGGERED
         session.handoff_reason = reason
         db.add(
@@ -166,9 +200,14 @@ class SessionOrchestrator:
             OutboundEvent(
                 type="handoff.triggered",
                 session_id=session.id,
-                payload={"reason": reason},
+                payload={"reason": reason, "text": "Canlı temsilciye aktarım başlatıldı.", "role": TurnRole.HANDOFF.value, "route": "handoff"},
             )
         )
+
+    def cancel_main_route(self, session_id: str) -> None:
+        task = self._active_main_tasks.get(session_id)
+        if task and not task.done():
+            task.cancel()
 
     def _select_prefix_phrase(self, transcript: str) -> str:
         text = transcript.lower()

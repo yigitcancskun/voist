@@ -19,6 +19,7 @@ import {
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { dashboardPillClassName } from "@/components/dashboard/pill-styles"
+import { AGENT_BANK_NAME, AGENT_DISPLAY_NAME } from "@/lib/agent"
 import { approveCandidate, deleteCandidate, getDatasetExportUrl, updateCandidate } from "@/lib/api"
 import type { DpoCandidate } from "@/lib/types"
 
@@ -77,7 +78,7 @@ export function DpoReviewConsole({ initialCandidates }: { initialCandidates: Dpo
       <RouteHeader
         eyebrow="DPO Review"
         title="Review, edit, approve, and export DPO training pairs."
-        description="This route is the human gate between generated review candidates and the final JSONL dataset used for model training."
+        description={`This route is the human gate between generated ${AGENT_BANK_NAME} review candidates and the final JSONL dataset used to tune ${AGENT_DISPLAY_NAME}.`}
         actions={
           <div className="space-y-3 rounded-[1.75rem] border border-border/80 bg-card/85 p-4 shadow-sm">
             <div className="flex items-center justify-between gap-3">

@@ -7,6 +7,7 @@ import {
   AlarmClockIcon,
   Alert02Icon,
   ArrowReloadHorizontalIcon,
+  BubbleChatAddIcon,
   CheckmarkCircle02Icon,
 } from "@hugeicons/core-free-icons";
 import { Badge } from "@/components/ui/badge";
@@ -27,6 +28,7 @@ type AppSidebarProps = {
   connectionState: "LIVE" | "OFFLINE";
   onSelectSession: (sessionId: string) => void | Promise<void>;
   onRefresh: () => void | Promise<void>;
+  onNewSession: () => void | Promise<void>;
 };
 
 export function AppSidebar({
@@ -36,6 +38,7 @@ export function AppSidebar({
   connectionState,
   onSelectSession,
   onRefresh,
+  onNewSession,
 }: AppSidebarProps) {
   return (
     <aside className="hidden min-h-[calc(100svh-7rem)] rounded-[2rem] border border-sidebar-border/80 bg-card/90 shadow-sm backdrop-blur md:flex md:flex-col">
@@ -88,6 +91,15 @@ export function AppSidebar({
               <p>Live stream is unavailable. Session monitoring will resume when the backend socket reconnects.</p>
             </div>
           ) : null}
+          <Button
+            variant="outline"
+            size="sm"
+            className="w-full justify-start rounded-full"
+            onClick={onNewSession}
+          >
+            <HugeiconsIcon icon={BubbleChatAddIcon} data-icon="inline-start" strokeWidth={1.8} />
+            New session
+          </Button>
           <Button
             variant="outline"
             size="sm"

@@ -13,8 +13,8 @@ from src.services.metrics import MetricsService
 from src.services.retrieval import RetrievalService
 from src.services.runtime_settings import RuntimeSettingsCache
 from src.services.session_orchestrator import SessionOrchestrator
-from src.services.stt import PassthroughSTTAdapter
-from src.services.tts import TTSSimulator
+from src.services.stt import ProviderSTTAdapter, PassthroughSTTAdapter
+from src.services.tts import ProviderTTSService, TTSSimulator
 
 
 @dataclass(slots=True)
@@ -23,8 +23,8 @@ class ServiceContainer:
     engine: AsyncEngine
     session_factory: async_sessionmaker
     emotion_analyzer: EmotionAnalyzerService
-    stt_adapter: PassthroughSTTAdapter
-    tts_service: TTSSimulator
+    stt_adapter: PassthroughSTTAdapter | ProviderSTTAdapter
+    tts_service: TTSSimulator | ProviderTTSService
     llm_service: LLMService
     retrieval_service: RetrievalService
     settings_cache: RuntimeSettingsCache
@@ -39,8 +39,8 @@ def build_container(settings: Settings) -> ServiceContainer:
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
     emotion_analyzer = EmotionAnalyzerService(settings)
-    stt_adapter = PassthroughSTTAdapter(settings)
-    tts_service = TTSSimulator()
+    stt_adapter = ProviderSTTAdapter(settings) if settings.provider_api_key else PassthroughSTTAdapter(settings)
+    tts_service = ProviderTTSService(settings) if settings.provider_api_key else TTSSimulator(settings)
     llm_service = LLMService(settings)
     retrieval_service = RetrievalService(settings)
     settings_cache = RuntimeSettingsCache(settings)

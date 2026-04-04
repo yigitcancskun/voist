@@ -44,6 +44,9 @@ async def test_orchestrator_emits_prefix_and_main_tokens():
         events.append(event)
 
     class FakeAsyncSession:
+        def add(self, value):
+            return None
+
         async def flush(self):
             return None
 

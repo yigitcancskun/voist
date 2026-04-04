@@ -28,13 +28,7 @@ class LLMService:
             input=[
                 {
                     "role": "system",
-                    "content": (
-                        "Türkçe konuşan bir çağrı merkezi asistanı gibi davran. "
-                        "Kısa, net, empatik ve aksiyon odaklı cevap ver. "
-                        "Her zaman doğru Türkçe karakterler kullan: ç, ğ, ı, İ, ö, ş, ü. "
-                        "ASCII Türkçe yazımı kullanma. "
-                        f"RAG baglami:\n{context}"
-                    ),
+                    "content": self._system_prompt(context),
                 },
                 {"role": "user", "content": transcript},
             ],
@@ -80,3 +74,22 @@ class LLMService:
         if "acil" in text:
             return "Durumu önceliklendiriyorum. Gerekli işlemi hemen başlatıyorum."
         return "Talebinizi işleme aldım. Kontrol edip en hızlı şekilde devam edeceğim."
+
+    def _system_prompt(self, context: str) -> str:
+        if self.settings.agent_profile == "turkish_banking":
+            return (
+                f"{self.settings.agent_bank_name} için çalışan Türkçe bir bankacılık çağrı merkezi asistanı gibi davran. "
+                "Kart çalınması, şüpheli işlem, hesap erişimi, transfer sorunu ve güvenlik çağrılarında önce riski azalt, sonra en az gerekli doğrulamayı iste. "
+                "Kısa, net, sakin, güven veren ve aksiyon odaklı cevap ver. "
+                "Müşteri panikliyse ilk cümlede kontrolün sende olduğunu hissettir. "
+                "Tamamlanmamış işlemleri olmuş gibi söyleme; başlatıldı, kontrol ediliyor, doğrulama gerekiyor gibi doğru durum dili kullan. "
+                "Her zaman doğru Türkçe karakterler kullan: ç, ğ, ı, İ, ö, ş, ü. ASCII Türkçe yazımı kullanma. "
+                f"RAG bağlamı:\n{context}"
+            )
+        return (
+            "Türkçe konuşan bir çağrı merkezi asistanı gibi davran. "
+            "Kısa, net, empatik ve aksiyon odaklı cevap ver. "
+            "Her zaman doğru Türkçe karakterler kullan: ç, ğ, ı, İ, ö, ş, ü. "
+            "ASCII Türkçe yazımı kullanma. "
+            f"RAG bağlamı:\n{context}"
+        )
