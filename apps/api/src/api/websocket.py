@@ -4,6 +4,7 @@ import io
 import logging
 import time
 import wave
+from dataclasses import replace
 from datetime import datetime
 from weakref import WeakSet
 
@@ -17,6 +18,8 @@ from src.models.enums import EventType, SessionState
 from src.schemas.session import (
     AudioChunkEvent,
     OutboundEvent,
+    PlaybackFinishedEvent,
+    PlaybackStartedEvent,
     SessionEndEvent,
     SessionStartEvent,
     TranscriptFinalEvent,
@@ -31,10 +34,15 @@ audio_buffers: dict[str, bytearray] = {}
 partial_transcript_text: dict[str, str] = {}
 partial_transcript_bytes: dict[str, int] = {}
 partial_transcript_at: dict[str, float] = {}
+emotion_analysis_bytes: dict[str, int] = {}
+emotion_analysis_at: dict[str, float] = {}
 
 PARTIAL_STT_MIN_INTERVAL_S = 1.0
 PARTIAL_STT_MIN_BUFFER_BYTES = 16000 * 2
 PARTIAL_STT_MIN_NEW_BYTES = 16000 * 2
+EMOTION_ANALYSIS_MIN_INTERVAL_S = 0.8
+EMOTION_ANALYSIS_MIN_BUFFER_BYTES = 16000 * 2
+EMOTION_ANALYSIS_MIN_NEW_BYTES = 16000
 
 
 @router.websocket("/ws/live-session")
@@ -72,6 +80,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     partial_transcript_text[session.id] = ""
                     partial_transcript_bytes[session.id] = 0
                     partial_transcript_at[session.id] = 0.0
+                    emotion_analysis_bytes[session.id] = 0
+                    emotion_analysis_at[session.id] = 0.0
+                    container.barge_in.reset_session(session.id)
                     logger.info("session.start call_id=%s", session.id)
                     await publish(
                         OutboundEvent(
@@ -89,34 +100,74 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         continue
                     audio_bytes = base64.b64decode(payload.payload.data)
                     audio_buffers.setdefault(session.id, bytearray()).extend(audio_bytes)
-                    analysis = container.emotion_analyzer.analyze_audio_bytes(
-                        audio_bytes=audio_bytes,
-                        session_score=session.emotion_score,
-                        sample_rate=16000,
-                    )
-                    session.emotion_score = analysis.updated_session_score
-                    session.latest_emotion_delta = analysis.emotion_delta
-                    db.add(
-                        EmotionSample(
+                    if container.settings.barge_in_enabled:
+                        for event in container.barge_in.process_chunk(
+                            session.id,
+                            audio_bytes,
+                            agent_speaking=container.orchestrator.is_agent_speaking(session.id),
+                            timestamp_ms=int(time.time() * 1000),
+                        ):
+                            if event.kind == "candidate":
+                                await publish(
+                                    OutboundEvent(
+                                        type="system.interrupt_candidate",
+                                        session_id=session.id,
+                                        payload={
+                                            "timestamp_ms": event.timestamp_ms,
+                                            "vad_score": event.vad_score,
+                                        },
+                                    )
+                                )
+                            elif event.kind == "interrupt":
+                                playback_token = container.orchestrator.interrupt_response(session.id)
+                                audio_buffers[session.id] = bytearray(event.captured_audio)
+                                partial_transcript_text[session.id] = ""
+                                partial_transcript_bytes[session.id] = 0
+                                partial_transcript_at[session.id] = 0.0
+                                await publish(
+                                    OutboundEvent(
+                                        type="system.interrupt",
+                                        session_id=session.id,
+                                        payload={
+                                            "timestamp_ms": event.timestamp_ms,
+                                            "reason": "speech_barge_in",
+                                            "speech_score": event.speech_score,
+                                            "playback_token": playback_token,
+                                        },
+                                    )
+                                )
+                    try:
+                        analysis = _maybe_analyze_emotion(
+                            container=container,
                             session_id=session.id,
-                            angry_probability=analysis.angry_probability,
-                            calm_probability=analysis.calm_probability,
-                            emotion_delta=analysis.emotion_delta,
-                            session_score=analysis.updated_session_score,
+                            session_score=session.emotion_score,
                         )
-                    )
-                    await publish(
-                        OutboundEvent(
-                            type="emotion.update",
-                            session_id=session.id,
-                            payload={
-                                "angry_probability": analysis.angry_probability,
-                                "calm_probability": analysis.calm_probability,
-                                "emotion_delta": analysis.emotion_delta,
-                                "emotion_score": analysis.updated_session_score,
-                            },
-                        )
-                    )
+                        if analysis:
+                            session.emotion_score = analysis.updated_session_score
+                            session.latest_emotion_delta = analysis.emotion_delta
+                            db.add(
+                                EmotionSample(
+                                    session_id=session.id,
+                                    angry_probability=analysis.angry_probability,
+                                    calm_probability=analysis.calm_probability,
+                                    emotion_delta=analysis.emotion_delta,
+                                    session_score=analysis.updated_session_score,
+                                )
+                            )
+                            await publish(
+                                OutboundEvent(
+                                    type="emotion.update",
+                                    session_id=session.id,
+                                    payload={
+                                        "angry_probability": analysis.angry_probability,
+                                        "calm_probability": analysis.calm_probability,
+                                        "emotion_delta": analysis.emotion_delta,
+                                        "emotion_score": analysis.updated_session_score,
+                                    },
+                                )
+                            )
+                    except Exception:
+                        logger.exception("emotion.analyze_failed call_id=%s", session.id)
                     decision = container.handoff_service.evaluate(session, stt_confidence=None)
                     await publish(
                         OutboundEvent(
@@ -125,11 +176,13 @@ async def live_session_socket(websocket: WebSocket) -> None:
                             payload=build_risk_payload(decision),
                         )
                     )
-                    partial_text = await _maybe_emit_partial_transcript(
-                        container=container,
-                        session_id=session.id,
-                        publish=publish,
-                    )
+                    partial_text = ""
+                    if not container.orchestrator.is_agent_speaking(session.id):
+                        partial_text = await _maybe_emit_partial_transcript(
+                            container=container,
+                            session_id=session.id,
+                            publish=publish,
+                        )
                     if partial_text:
                         decision = container.handoff_service.evaluate(
                             session,
@@ -161,6 +214,14 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         )
                     await db.commit()
 
+                elif message_type == "playback.started" and active_session_id:
+                    payload = PlaybackStartedEvent.model_validate(message)
+                    container.orchestrator.mark_playback_started(active_session_id, payload.payload.playback_token)
+
+                elif message_type == "playback.finished" and active_session_id:
+                    payload = PlaybackFinishedEvent.model_validate(message)
+                    container.orchestrator.mark_playback_finished(active_session_id, payload.payload.playback_token)
+
                 elif message_type == "transcript.partial" and active_session_id:
                     payload = TranscriptPartialEvent.model_validate(message)
                     await publish(
@@ -180,16 +241,20 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     final_text = payload.payload.text.strip()
                     if not final_text and active_session_id in audio_buffers:
                         user_wav_bytes = _pcm16_to_wav_bytes(bytes(audio_buffers[active_session_id]))
-                        transcribed = await container.stt_adapter.transcribe_audio(user_wav_bytes)
-                        final_text = transcribed.text
+                        try:
+                            transcribed = await container.stt_adapter.transcribe_audio(user_wav_bytes)
+                            final_text = transcribed.text
+                        except Exception:
+                            logger.exception("stt.final_transcribe_failed call_id=%s", session.id)
                     if not final_text:
                         final_text = partial_transcript_text.get(active_session_id, "").strip()
                     elif active_session_id in audio_buffers and audio_buffers[active_session_id]:
                         user_wav_bytes = _pcm16_to_wav_bytes(bytes(audio_buffers[active_session_id]))
                     segment = await container.stt_adapter.validate_segment(final_text, None)
                     if not segment.text:
-                        segment = segment.model_copy(
-                            update={"text": partial_transcript_text.get(active_session_id, "").strip()}
+                        segment = replace(
+                            segment,
+                            text=partial_transcript_text.get(active_session_id, "").strip(),
                         )
                     if not segment.text:
                         audio_buffers[session.id] = bytearray()
@@ -205,13 +270,16 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         stt_confidence=segment.confidence,
                         publish=publish,
                     )
-                    await container.audio_storage.persist_wav(
-                        db,
-                        session.id,
-                        "user_input",
-                        user_wav_bytes,
-                        turn_id=user_turn.id,
-                    )
+                    try:
+                        await container.audio_storage.persist_wav(
+                            db,
+                            session.id,
+                            "user_input",
+                            user_wav_bytes,
+                            turn_id=user_turn.id,
+                        )
+                    except Exception:
+                        logger.exception("audio_storage.user_input_failed call_id=%s", session.id)
                     await publish(
                         OutboundEvent(
                             type="session.state",
@@ -223,6 +291,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     partial_transcript_text[session.id] = ""
                     partial_transcript_bytes[session.id] = 0
                     partial_transcript_at[session.id] = 0.0
+                    emotion_analysis_bytes[session.id] = 0
+                    emotion_analysis_at[session.id] = 0.0
+                    container.barge_in.reset_session(session.id)
                     await db.commit()
 
                 elif message_type == "session.end" and active_session_id:
@@ -246,6 +317,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     partial_transcript_text.pop(session.id, None)
                     partial_transcript_bytes.pop(session.id, None)
                     partial_transcript_at.pop(session.id, None)
+                    emotion_analysis_bytes.pop(session.id, None)
+                    emotion_analysis_at.pop(session.id, None)
+                    container.barge_in.reset_session(session.id)
                     asyncio.create_task(_run_post_call_pipeline(container, session.id))
 
         except WebSocketDisconnect:
@@ -255,6 +329,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                 partial_transcript_text.pop(active_session_id, None)
                 partial_transcript_bytes.pop(active_session_id, None)
                 partial_transcript_at.pop(active_session_id, None)
+                emotion_analysis_bytes.pop(active_session_id, None)
+                emotion_analysis_at.pop(active_session_id, None)
+                container.barge_in.reset_session(active_session_id)
             return
         except RuntimeError as exc:
             if "WebSocket is not connected" in str(exc):
@@ -264,15 +341,22 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     partial_transcript_text.pop(active_session_id, None)
                     partial_transcript_bytes.pop(active_session_id, None)
                     partial_transcript_at.pop(active_session_id, None)
+                    emotion_analysis_bytes.pop(active_session_id, None)
+                    emotion_analysis_at.pop(active_session_id, None)
+                    container.barge_in.reset_session(active_session_id)
                 return
             raise
         except Exception:
+            logger.exception("websocket.live_session_failed call_id=%s", active_session_id)
             active_sockets.discard(websocket)
             if active_session_id:
                 audio_buffers.pop(active_session_id, None)
                 partial_transcript_text.pop(active_session_id, None)
                 partial_transcript_bytes.pop(active_session_id, None)
                 partial_transcript_at.pop(active_session_id, None)
+                emotion_analysis_bytes.pop(active_session_id, None)
+                emotion_analysis_at.pop(active_session_id, None)
+                container.barge_in.reset_session(active_session_id)
             raise
 
 
@@ -318,7 +402,11 @@ async def _maybe_emit_partial_transcript(
 
     partial_transcript_at[session_id] = now
     partial_transcript_bytes[session_id] = current_size
-    segment = await container.stt_adapter.transcribe_audio(_pcm16_to_wav_bytes(bytes(buffer)))
+    try:
+        segment = await container.stt_adapter.transcribe_audio(_pcm16_to_wav_bytes(bytes(buffer)))
+    except Exception:
+        logger.exception("stt.partial_transcribe_failed call_id=%s", session_id)
+        return ""
     text = segment.text.strip()
     if not text or text == partial_transcript_text.get(session_id, ""):
         return ""
@@ -332,6 +420,35 @@ async def _maybe_emit_partial_transcript(
         )
     )
     return text
+
+
+def _maybe_analyze_emotion(
+    *,
+    container: ServiceContainer,
+    session_id: str,
+    session_score: int,
+):
+    buffer = audio_buffers.get(session_id)
+    if not buffer:
+        return None
+
+    now = time.monotonic()
+    current_size = len(buffer)
+    previous_size = emotion_analysis_bytes.get(session_id, 0)
+    if current_size < EMOTION_ANALYSIS_MIN_BUFFER_BYTES:
+        return None
+    if (now - emotion_analysis_at.get(session_id, 0.0)) < EMOTION_ANALYSIS_MIN_INTERVAL_S:
+        return None
+    if (current_size - previous_size) < EMOTION_ANALYSIS_MIN_NEW_BYTES:
+        return None
+
+    emotion_analysis_at[session_id] = now
+    emotion_analysis_bytes[session_id] = current_size
+    return container.emotion_analyzer.analyze_audio_bytes(
+        audio_bytes=bytes(buffer),
+        session_score=session_score,
+        sample_rate=16000,
+    )
 
 
 def _pcm16_to_wav_bytes(audio_bytes: bytes, sample_rate: int = 16000) -> bytes:

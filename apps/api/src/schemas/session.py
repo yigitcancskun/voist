@@ -85,6 +85,20 @@ class SessionEndEvent(BaseModel):
     event: Literal["session.end"]
 
 
+class PlaybackBody(BaseModel):
+    playback_token: str
+
+
+class PlaybackStartedEvent(BaseModel):
+    event: Literal["playback.started"]
+    payload: PlaybackBody
+
+
+class PlaybackFinishedEvent(BaseModel):
+    event: Literal["playback.finished"]
+    payload: PlaybackBody
+
+
 class OutboundEvent(BaseModel):
     type: str
     session_id: str

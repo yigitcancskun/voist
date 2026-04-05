@@ -3,6 +3,7 @@ import base64
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +15,7 @@ from src.services.llm import LLMService
 from src.services.retrieval import RetrievalService
 from src.services.audio_storage import AudioStorageService
 from src.services.tts import TTSSimulator
+from src.services.turkish_text import sanitize_voice_text
 from src.services.vector_store import VectorStoreService
 
 EventPublisher = Callable[[OutboundEvent], Awaitable[None]]
@@ -60,6 +62,8 @@ class SessionOrchestrator:
         self.audio_storage = audio_storage
         self.vector_store = vector_store
         self._active_main_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_response_tokens: dict[str, str] = {}
+        self._playing_response_tokens: dict[str, str] = {}
 
     async def handle_transcript_final(
         self,
@@ -106,9 +110,10 @@ class SessionOrchestrator:
             await db.flush()
             return user_turn
 
+        playback_token = self.begin_response_cycle(session.id)
         logger.info("relay.start call_id=%s", session.id)
-        prefix_task = asyncio.create_task(self._run_prefix_route(db, session, transcript, publish))
-        main_task = asyncio.create_task(self._run_main_route(db, session, transcript, publish))
+        prefix_task = asyncio.create_task(self._run_prefix_route(db, session, transcript, publish, playback_token))
+        main_task = asyncio.create_task(self._run_main_route(db, session, transcript, publish, playback_token))
 
         try:
             await asyncio.gather(prefix_task, main_task)
@@ -147,24 +152,31 @@ class SessionOrchestrator:
         session: CallSession,
         transcript: str,
         publish: EventPublisher,
+        playback_token: str,
     ) -> None:
         started = time.perf_counter()
         phrase = self._select_prefix_phrase(transcript)
+        phrase = sanitize_voice_text(phrase)
         utterance = await self.tts_service.synthesize(phrase, route="prefix")
+        if not self.is_token_active(session.id, playback_token):
+            return
         latency_ms = (time.perf_counter() - started) * 1000
         session.avg_prefix_latency_ms = latency_ms
         logger.info("relay.prefix_done call_id=%s latency_ms=%.2f", session.id, latency_ms)
         prefix_turn = CallTurn(session_id=session.id, role=TurnRole.PREFIX, content=utterance.text, route="prefix")
         db.add(prefix_turn)
         await db.flush()
-        await self.audio_storage.persist_wav(
-            db,
-            session.id,
-            "prefix_tts",
-            utterance.audio_bytes,
-            turn_id=prefix_turn.id,
-            mime_type=utterance.content_type or "audio/wav",
-        )
+        try:
+            await self.audio_storage.persist_wav(
+                db,
+                session.id,
+                "prefix_tts",
+                utterance.audio_bytes,
+                turn_id=prefix_turn.id,
+                mime_type=utterance.content_type or "audio/wav",
+            )
+        except Exception:
+            logger.exception("audio_storage.prefix_failed call_id=%s", session.id)
         await self.vector_store.index_turn(
             session_id=session.id,
             turn_id=prefix_turn.id,
@@ -190,6 +202,7 @@ class SessionOrchestrator:
                     "latency_ms": latency_ms,
                     "role": TurnRole.PREFIX.value,
                     "route": "prefix",
+                    "playback_token": playback_token,
                     **build_tts_payload(utterance),
                 },
             )
@@ -201,37 +214,62 @@ class SessionOrchestrator:
         session: CallSession,
         transcript: str,
         publish: EventPublisher,
+        playback_token: str,
     ) -> None:
         self._active_main_tasks[session.id] = asyncio.current_task()  # type: ignore[assignment]
         started = time.perf_counter()
-        context = await self.retrieval_service.fetch_context(transcript)
+        try:
+            context = await self.retrieval_service.fetch_context(transcript)
+        except Exception:
+            logger.exception("retrieval.fetch_context_failed call_id=%s", session.id)
+            context = type("FallbackRetrievalContext", (), {"to_prompt": lambda self: "Ek baglam yok."})()
         buffer: list[str] = []
         first_token_ms: float | None = None
-        async for token in self.llm_service.stream_response(transcript, context.to_prompt()):
+        try:
+            async for token in self.llm_service.stream_response(transcript, context.to_prompt()):
+                if not self.is_token_active(session.id, playback_token):
+                    return
+                if first_token_ms is None:
+                    first_token_ms = (time.perf_counter() - started) * 1000
+                    session.avg_main_latency_ms = first_token_ms
+                buffer.append(token)
+                await publish(
+                    OutboundEvent(
+                        type="llm.token",
+                        session_id=session.id,
+                        payload={"text": token, "token": token, "playback_token": playback_token},
+                    )
+                )
+        except Exception:
+            logger.exception("llm.stream_response_failed call_id=%s", session.id)
+
+        response_text = "".join(buffer).strip()
+        if not response_text:
+            response_text = self.llm_service.fallback_response(transcript)
             if first_token_ms is None:
                 first_token_ms = (time.perf_counter() - started) * 1000
                 session.avg_main_latency_ms = first_token_ms
-            buffer.append(token)
-            await publish(
-                OutboundEvent(type="llm.token", session_id=session.id, payload={"text": token, "token": token})
-            )
-
-        response_text = "".join(buffer).strip()
+        response_text = sanitize_voice_text(response_text)
         utterance = await self.tts_service.synthesize(response_text, route="main")
+        if not self.is_token_active(session.id, playback_token):
+            return
         total_latency_ms = (time.perf_counter() - started) * 1000
         session.total_latency_ms = total_latency_ms
         logger.info("relay.main_done call_id=%s total_latency_ms=%.2f", session.id, total_latency_ms)
         assistant_turn = CallTurn(session_id=session.id, role=TurnRole.ASSISTANT, content=utterance.text, route="main")
         db.add(assistant_turn)
         await db.flush()
-        await self.audio_storage.persist_wav(
-            db,
-            session.id,
-            "agent_tts",
-            utterance.audio_bytes,
-            turn_id=assistant_turn.id,
-            mime_type=utterance.content_type or "audio/wav",
-        )
+        try:
+            await self.audio_storage.persist_wav(
+                db,
+                session.id,
+                "agent_tts",
+                utterance.audio_bytes,
+                turn_id=assistant_turn.id,
+                mime_type=utterance.content_type or "audio/wav",
+            )
+        except Exception:
+            logger.exception("audio_storage.main_failed call_id=%s", session.id)
         await self.vector_store.index_turn(
             session_id=session.id,
             turn_id=assistant_turn.id,
@@ -258,6 +296,7 @@ class SessionOrchestrator:
                     "total_latency_ms": total_latency_ms,
                     "role": TurnRole.ASSISTANT.value,
                     "route": "main",
+                    "playback_token": playback_token,
                     **build_tts_payload(utterance),
                 },
             )
@@ -274,16 +313,34 @@ class SessionOrchestrator:
     ) -> None:
         if session.state == SessionState.HANDOFF_TRIGGERED:
             return
+        playback_token = self.begin_response_cycle(session.id)
         session.state = SessionState.HANDOFF_TRIGGERED
         session.handoff_reason = reason
-        db.add(
-            CallTurn(
-                session_id=session.id,
-                role=TurnRole.HANDOFF,
-                content="Escalation to a live agent has started.",
-                route="handoff",
-            )
+        handoff_text = sanitize_voice_text(self._build_handoff_text(reason))
+        utterance = await self.tts_service.synthesize(handoff_text, route="handoff")
+        if not self.is_token_active(session.id, playback_token):
+            return
+        handoff_turn = CallTurn(
+            session_id=session.id,
+            role=TurnRole.HANDOFF,
+            content=utterance.text,
+            route="handoff",
         )
+        db.add(
+            handoff_turn
+        )
+        await db.flush()
+        try:
+            await self.audio_storage.persist_wav(
+                db,
+                session.id,
+                "handoff_tts",
+                utterance.audio_bytes,
+                turn_id=handoff_turn.id,
+                mime_type=utterance.content_type or "audio/wav",
+            )
+        except Exception:
+            logger.exception("audio_storage.handoff_failed call_id=%s", session.id)
         db.add(
             SystemEvent(session_id=session.id, event_type=EventType.HANDOFF, payload={"reason": reason})
         )
@@ -293,9 +350,11 @@ class SessionOrchestrator:
                 session_id=session.id,
                 payload={
                     "reason": reason,
-                    "text": "Escalation to a live agent has started.",
+                    "text": utterance.text,
                     "role": TurnRole.HANDOFF.value,
                     "route": "handoff",
+                    "playback_token": playback_token,
+                    **build_tts_payload(utterance),
                     **(build_risk_payload(decision, reason) if decision is not None else {}),
                 },
             )
@@ -306,6 +365,31 @@ class SessionOrchestrator:
         if task and not task.done():
             task.cancel()
 
+    def begin_response_cycle(self, session_id: str) -> str:
+        playback_token = uuid4().hex
+        self._active_response_tokens[session_id] = playback_token
+        return playback_token
+
+    def is_token_active(self, session_id: str, playback_token: str) -> bool:
+        return self._active_response_tokens.get(session_id) == playback_token
+
+    def mark_playback_started(self, session_id: str, playback_token: str) -> None:
+        if self.is_token_active(session_id, playback_token):
+            self._playing_response_tokens[session_id] = playback_token
+
+    def mark_playback_finished(self, session_id: str, playback_token: str) -> None:
+        if self._playing_response_tokens.get(session_id) == playback_token:
+            self._playing_response_tokens.pop(session_id, None)
+
+    def is_agent_speaking(self, session_id: str) -> bool:
+        return session_id in self._playing_response_tokens
+
+    def interrupt_response(self, session_id: str) -> str | None:
+        token = self._active_response_tokens.pop(session_id, None)
+        self._playing_response_tokens.pop(session_id, None)
+        self.cancel_main_route(session_id)
+        return token
+
     def _select_prefix_phrase(self, transcript: str) -> str:
         text = transcript.lower()
         if "acil" in text:
@@ -315,3 +399,11 @@ class SessionOrchestrator:
         if "card" in text or "kart" in text:
             return "Kart işlemini kontrol ediyorum."
         return "Talebinizi kontrol ediyorum."
+
+    def _build_handoff_text(self, reason: str) -> str:
+        lowered = reason.lower()
+        if "customer requested human escalation" in lowered:
+            return "Tamam, sizi canlı temsilciye aktarıyorum. Lütfen hatta kalın."
+        if "verbal escalation" in lowered or "high emotion" in lowered:
+            return "Sakin ilerleyebilmek için sizi canlı temsilciye aktarıyorum. Lütfen hatta kalın."
+        return "Tamam, sizi canlı temsilciye aktarıyorum. Lütfen hatta kalın."

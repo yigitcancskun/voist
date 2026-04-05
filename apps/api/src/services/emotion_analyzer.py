@@ -66,7 +66,10 @@ class EmotionAnalyzerService:
             if "calm" in label or "sakin" in label:
                 calm = probability
 
-        delta = round((calm - angry) * self.settings.emotion_weight)
+        confidence_gap = calm - angry
+        delta = round(confidence_gap * self.settings.emotion_weight)
+        if delta == 0 and abs(confidence_gap) >= 0.02:
+            delta = 1 if confidence_gap > 0 else -1
         updated_score = max(0, min(100, session_score + delta))
         return EmotionAnalysisResult(
             angry_probability=round(angry, 4),

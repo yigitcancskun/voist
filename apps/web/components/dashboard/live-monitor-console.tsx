@@ -18,6 +18,8 @@ import type { LiveWorkspaceTurn, RiskBreakdown, SessionDetail, SessionSummary, S
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE_URL ?? "ws://localhost:8000";
+const SILENCE_ENDPOINT_MS = 450;
+const TRANSCRIPT_SETTLE_MS = 180;
 
 const DEFAULT_RISK: RiskBreakdown = {
   risk_score: 0,
@@ -42,6 +44,43 @@ type PipelineState = {
   ttsProvider: string;
   ttsMode: string;
 };
+
+type BrowserSpeechRecognitionResult = {
+  isFinal: boolean;
+  0: {
+    transcript: string;
+  };
+};
+
+type BrowserSpeechRecognitionEvent = {
+  resultIndex: number;
+  results: ArrayLike<BrowserSpeechRecognitionResult>;
+};
+
+type BrowserSpeechRecognitionErrorEvent = {
+  error: string;
+};
+
+type BrowserSpeechRecognition = {
+  lang: string;
+  interimResults: boolean;
+  continuous: boolean;
+  maxAlternatives: number;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
+
+declare global {
+  interface Window {
+    SpeechRecognition?: BrowserSpeechRecognitionConstructor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
+  }
+}
 
 const DEFAULT_PIPELINE: PipelineState = {
   stage: "Idle",
@@ -85,6 +124,11 @@ export function LiveMonitorConsole({
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   const partialTranscriptRef = useRef("");
   const turnStartedAtRef = useRef<number | null>(null);
+  const responseStartedAtRef = useRef<number | null>(null);
+  const lastTranscriptAtRef = useRef<number>(0);
+  const mountedRef = useRef(true);
+  const speechRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+  const speechRecognitionActiveRef = useRef(false);
   const audioContextRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
@@ -93,7 +137,11 @@ export function LiveMonitorConsole({
   const lastSpeechAtRef = useRef(0);
   const utterancePendingRef = useRef(false);
   const firstTokenSeenRef = useRef(false);
-  const interactionModeRef = useRef<"listening" | "processing" | "speaking">("listening");
+  const interactionModeRef = useRef<"listening" | "processing" | "speaking" | "interrupt_candidate">("listening");
+  const activePlaybackTokenRef = useRef<string | null>(null);
+  const invalidatedPlaybackTokensRef = useRef<Set<string>>(new Set());
+  const activeBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const activeHtmlAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const selectedSession = sessions.find((session) => session.id === selectedSessionId) ?? initialDetail?.session ?? null;
   const riskProgress = Math.min(100, Math.max(0, risk.risk_score));
@@ -108,6 +156,52 @@ export function LiveMonitorConsole({
   function updatePartialTranscript(value: string) {
     partialTranscriptRef.current = value;
     setPartialTranscript(value);
+  }
+
+  function sendPlaybackEvent(event: "playback.started" | "playback.finished", playbackToken: string) {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !selectedSessionIdRef.current || !playbackToken) {
+      return;
+    }
+    socket.send(JSON.stringify({ event, payload: { playback_token: playbackToken } }));
+  }
+
+  function stopActivePlayback() {
+    try {
+      activeBufferSourceRef.current?.stop(0);
+    } catch {}
+    activeBufferSourceRef.current?.disconnect();
+    activeBufferSourceRef.current = null;
+    try {
+      activeHtmlAudioRef.current?.pause();
+      if (activeHtmlAudioRef.current) {
+        activeHtmlAudioRef.current.currentTime = 0;
+      }
+    } catch {}
+    activeHtmlAudioRef.current = null;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }
+
+  function acceptPlaybackToken(playbackToken: string) {
+    if (!playbackToken) {
+      return true;
+    }
+    if (invalidatedPlaybackTokensRef.current.has(playbackToken)) {
+      return false;
+    }
+    if (!activePlaybackTokenRef.current) {
+      activePlaybackTokenRef.current = playbackToken;
+      return true;
+    }
+    return activePlaybackTokenRef.current === playbackToken;
+  }
+
+  function resetPlaybackToken(playbackToken?: string | null) {
+    if (!playbackToken || activePlaybackTokenRef.current === playbackToken) {
+      activePlaybackTokenRef.current = null;
+    }
   }
 
   const statusTone = useMemo(() => {
@@ -132,18 +226,28 @@ export function LiveMonitorConsole({
 
   function attachSocketListeners(ws: WebSocket) {
     ws.onopen = () => {
+      const sessionId = selectedSessionIdRef.current;
       setConnectionState("Ready");
       setMicError("");
+      if (sessionId) {
+        ws.send(JSON.stringify({ event: "session.start", metadata: { call_id: sessionId } }));
+      }
     };
     ws.onclose = () => {
       if (socketRef.current === ws) {
         socketRef.current = null;
       }
       connectPromiseRef.current = null;
+      if (!mountedRef.current) {
+        return;
+      }
       setConnectionState("Reconnecting...");
       scheduleReconnect();
     };
     ws.onerror = () => {
+      if (!mountedRef.current) {
+        return;
+      }
       setConnectionState("Reconnecting...");
     };
     ws.onmessage = (event) => {
@@ -160,20 +264,23 @@ export function LiveMonitorConsole({
       }
 
       if (incoming.type === "transcript.partial") {
+        const text = String(incoming.payload.text ?? "");
         const sttPartialMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
         setPipeline((current) => ({
           ...current,
           stage: "Voice transcribing",
           sttPartialMs,
         }));
-        updatePartialTranscript(String(incoming.payload.text ?? ""));
+        updatePartialTranscript(text);
         return;
       }
 
       if (incoming.type === "transcript.final") {
         const text = String(incoming.payload.text ?? "").trim() || partialTranscriptRef.current.trim();
         const sttFinalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        responseStartedAtRef.current = performance.now();
         firstTokenSeenRef.current = false;
+        activePlaybackTokenRef.current = null;
         interactionModeRef.current = "processing";
         setPipeline((current) => ({
           ...current,
@@ -188,9 +295,29 @@ export function LiveMonitorConsole({
       }
 
       if (incoming.type === "prefix.response") {
+        const playbackToken = String(incoming.payload.playback_token ?? "");
+        if (!acceptPlaybackToken(playbackToken)) {
+          return;
+        }
         interactionModeRef.current = "speaking";
-        void queueSpeechPlayback(incoming.payload, audioContextRef.current);
-        const prefixMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        void queueSpeechPlayback(incoming.payload, audioContextRef.current, {
+          playbackToken,
+          canPlay: () => !playbackToken || !invalidatedPlaybackTokensRef.current.has(playbackToken),
+          onStart: () => sendPlaybackEvent("playback.started", playbackToken),
+          onFinish: () => {
+            sendPlaybackEvent("playback.finished", playbackToken);
+            if (activePlaybackTokenRef.current === playbackToken) {
+              interactionModeRef.current = "processing";
+            }
+          },
+          registerBufferSource: (source) => {
+            activeBufferSourceRef.current = source;
+          },
+          registerHtmlAudio: (audio) => {
+            activeHtmlAudioRef.current = audio;
+          },
+        });
+        const prefixMs = responseStartedAtRef.current ? Math.round(performance.now() - responseStartedAtRef.current) : null;
         setPipeline((current) => ({
           ...current,
           stage: "Playing reply",
@@ -209,10 +336,14 @@ export function LiveMonitorConsole({
       }
 
       if (incoming.type === "llm.token") {
+        const playbackToken = String(incoming.payload.playback_token ?? "");
+        if (playbackToken && !acceptPlaybackToken(playbackToken)) {
+          return;
+        }
         const token = String(incoming.payload.text ?? incoming.payload.token ?? "");
         if (!firstTokenSeenRef.current) {
           firstTokenSeenRef.current = true;
-          const firstTokenMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+          const firstTokenMs = responseStartedAtRef.current ? Math.round(performance.now() - responseStartedAtRef.current) : null;
           setPipeline((current) => ({
             ...current,
             stage: "Generating answer",
@@ -224,18 +355,40 @@ export function LiveMonitorConsole({
       }
 
       if (incoming.type === "main.response") {
+        const playbackToken = String(incoming.payload.playback_token ?? "");
+        if (!acceptPlaybackToken(playbackToken)) {
+          return;
+        }
         const text = String(incoming.payload.text ?? "");
-        const totalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        const totalMs = responseStartedAtRef.current ? Math.round(performance.now() - responseStartedAtRef.current) : null;
         interactionModeRef.current = "speaking";
-        void queueSpeechPlayback(incoming.payload, audioContextRef.current).finally(() => {
-          interactionModeRef.current = "listening";
-          utterancePendingRef.current = false;
-          speechActiveRef.current = false;
-          updatePartialTranscript("");
-          setPipeline((current) => ({
-            ...current,
-            stage: "Listening",
-          }));
+        void queueSpeechPlayback(incoming.payload, audioContextRef.current, {
+          playbackToken,
+          canPlay: () => !playbackToken || !invalidatedPlaybackTokensRef.current.has(playbackToken),
+          onStart: () => sendPlaybackEvent("playback.started", playbackToken),
+          onFinish: () => {
+            sendPlaybackEvent("playback.finished", playbackToken);
+            if (activePlaybackTokenRef.current !== playbackToken) {
+              return;
+            }
+            resetPlaybackToken(playbackToken);
+            interactionModeRef.current = "listening";
+            utterancePendingRef.current = false;
+            speechActiveRef.current = false;
+            responseStartedAtRef.current = null;
+            updatePartialTranscript("");
+            setPipeline((current) => ({
+              ...current,
+              stage: "Listening",
+            }));
+            startBrowserTranscription();
+          },
+          registerBufferSource: (source) => {
+            activeBufferSourceRef.current = source;
+          },
+          registerHtmlAudio: (audio) => {
+            activeHtmlAudioRef.current = audio;
+          },
         });
         setPipeline((current) => ({
           ...current,
@@ -254,10 +407,63 @@ export function LiveMonitorConsole({
         setRisk(normalizeRisk(incoming.payload));
       }
 
-      if (incoming.type === "handoff.triggered") {
+      if (incoming.type === "system.interrupt_candidate") {
+        if (interactionModeRef.current === "speaking") {
+          interactionModeRef.current = "interrupt_candidate";
+          setPipeline((current) => ({
+            ...current,
+            stage: "Interrupt candidate",
+          }));
+        }
+        return;
+      }
+
+      if (incoming.type === "system.interrupt") {
+        const playbackToken = String(incoming.payload.playback_token ?? "");
+        if (playbackToken) {
+          invalidatedPlaybackTokensRef.current.add(playbackToken);
+        }
+        stopActivePlayback();
+        resetPlaybackToken(playbackToken);
         interactionModeRef.current = "listening";
         utterancePendingRef.current = false;
-        setTurns((current) => [...current, makeTurn("HANDOFF", "handoff", String(incoming.payload.text ?? "Escalation to a live agent has started."))]);
+        setPipeline((current) => ({
+          ...current,
+          stage: "Listening",
+        }));
+        startBrowserTranscription();
+        return;
+      }
+
+      if (incoming.type === "handoff.triggered") {
+        const playbackToken = String(incoming.payload.playback_token ?? "");
+        if (!acceptPlaybackToken(playbackToken)) {
+          return;
+        }
+        interactionModeRef.current = "listening";
+        utterancePendingRef.current = false;
+        void queueSpeechPlayback(incoming.payload, audioContextRef.current, {
+          playbackToken,
+          canPlay: () => !playbackToken || !invalidatedPlaybackTokensRef.current.has(playbackToken),
+          onStart: () => sendPlaybackEvent("playback.started", playbackToken),
+          onFinish: () => {
+            sendPlaybackEvent("playback.finished", playbackToken);
+            resetPlaybackToken(playbackToken);
+          },
+          registerBufferSource: (source) => {
+            activeBufferSourceRef.current = source;
+          },
+          registerHtmlAudio: (audio) => {
+            activeHtmlAudioRef.current = audio;
+          },
+        });
+        setPipeline((current) => ({
+          ...current,
+          stage: "Playing reply",
+          ttsProvider: String(incoming.payload.provider ?? current.ttsProvider),
+          ttsMode: incoming.payload.audio_b64 ? "Avaz2 audio" : "Browser fallback",
+        }));
+        setTurns((current) => [...current, makeTurn("HANDOFF", "handoff", String(incoming.payload.text ?? "Tamam, sizi canlı temsilciye aktarıyorum. Lütfen hatta kalın."))]);
         setSessions((current) =>
           upsertSession(current, incoming.session_id, {
             state: "HANDOFF_TRIGGERED",
@@ -320,9 +526,11 @@ export function LiveMonitorConsole({
   }
 
   useEffect(() => {
+    mountedRef.current = true;
     void ensureSocketOpen().catch(() => null);
 
     return () => {
+      mountedRef.current = false;
       stopMicrophoneCapture(false).catch(() => null);
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
@@ -331,8 +539,13 @@ export function LiveMonitorConsole({
       connectPromiseRef.current = null;
       const current = socketRef.current;
       socketRef.current = null;
-      if (current && current.readyState !== WebSocket.CLOSED) {
+      if (current && current.readyState === WebSocket.OPEN) {
         current.close();
+      } else if (current && current.readyState === WebSocket.CONNECTING) {
+        current.onopen = () => current.close();
+        current.onmessage = null;
+        current.onerror = null;
+        current.onclose = null;
       }
     };
   }, []);
@@ -364,11 +577,15 @@ export function LiveMonitorConsole({
     setComposerValue("");
     setRisk(DEFAULT_RISK);
     turnStartedAtRef.current = null;
+    responseStartedAtRef.current = null;
+    lastTranscriptAtRef.current = 0;
     setPipeline({ ...DEFAULT_PIPELINE, stage: "Listening" });
     utterancePendingRef.current = false;
     speechActiveRef.current = false;
     firstTokenSeenRef.current = false;
     interactionModeRef.current = "listening";
+    activePlaybackTokenRef.current = null;
+    invalidatedPlaybackTokensRef.current.clear();
     setSessions((current) =>
       upsertSession(current, sessionId, {
         state: "LIVE",
@@ -418,6 +635,7 @@ export function LiveMonitorConsole({
     interactionModeRef.current = "processing";
     const turnStartedAt = performance.now();
     turnStartedAtRef.current = turnStartedAt;
+    responseStartedAtRef.current = turnStartedAt;
     setPipeline({
       ...DEFAULT_PIPELINE,
       stage: "LLM review",
@@ -426,6 +644,114 @@ export function LiveMonitorConsole({
     utterancePendingRef.current = true;
     socket.send(JSON.stringify({ event: "transcript.final", payload: { text } }));
     setComposerValue("");
+  }
+
+  function finalizeCurrentUtterance(stage: string) {
+    finalizeCurrentUtteranceWithText(stage, "");
+  }
+
+  function finalizeCurrentUtteranceWithText(stage: string, text: string) {
+    const currentSocket = socketRef.current;
+    const activeSessionId = selectedSessionIdRef.current;
+    if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN || !activeSessionId || utterancePendingRef.current) {
+      return;
+    }
+    stopBrowserTranscription();
+    speechActiveRef.current = false;
+    utterancePendingRef.current = true;
+    interactionModeRef.current = "processing";
+    responseStartedAtRef.current = performance.now();
+    setPipeline((current) => ({
+      ...current,
+      stage,
+    }));
+    currentSocket.send(JSON.stringify({ event: "transcript.final", payload: { text } }));
+  }
+
+  function startBrowserTranscription() {
+    const Recognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
+    if (!Recognition || speechRecognitionActiveRef.current || !mediaStreamRef.current || interactionModeRef.current !== "listening") {
+      return;
+    }
+
+    const recognition = speechRecognitionRef.current ?? new Recognition();
+    speechRecognitionRef.current = recognition;
+    recognition.lang = "tr-TR";
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+    recognition.onresult = (event) => {
+      let interimText = "";
+      let finalText = "";
+
+      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+        const result = event.results[index];
+        const transcript = result?.[0]?.transcript?.trim() ?? "";
+        if (!transcript) {
+          continue;
+        }
+        if (result.isFinal) {
+          finalText += `${transcript} `;
+        } else {
+          interimText += `${transcript} `;
+        }
+      }
+
+      const partialText = (finalText || interimText).trim();
+      if (partialText) {
+        lastTranscriptAtRef.current = performance.now();
+        const sttPartialMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        setPipeline((current) => ({
+          ...current,
+          stage: "Voice transcribing",
+          sttPartialMs,
+        }));
+        updatePartialTranscript(partialText);
+      }
+
+      if (finalText.trim()) {
+        const sttFinalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        setPipeline((current) => ({
+          ...current,
+          stage: "LLM review",
+          sttFinalMs,
+        }));
+        finalizeCurrentUtteranceWithText("LLM review", finalText.trim());
+      }
+    };
+    recognition.onerror = (event) => {
+      speechRecognitionActiveRef.current = false;
+      if (event.error !== "aborted" && event.error !== "no-speech") {
+        setMicError(`Browser STT error: ${event.error}`);
+      }
+    };
+    recognition.onend = () => {
+      speechRecognitionActiveRef.current = false;
+      if (mediaStreamRef.current && interactionModeRef.current === "listening") {
+        window.setTimeout(() => {
+          startBrowserTranscription();
+        }, 120);
+      }
+    };
+
+    try {
+      recognition.start();
+      speechRecognitionActiveRef.current = true;
+    } catch {
+      speechRecognitionActiveRef.current = false;
+    }
+  }
+
+  function stopBrowserTranscription() {
+    if (!speechRecognitionRef.current) {
+      return;
+    }
+    speechRecognitionActiveRef.current = false;
+    try {
+      speechRecognitionRef.current.stop();
+    } catch {
+      return;
+    }
   }
 
   async function startMicrophoneCapture() {
@@ -455,15 +781,14 @@ export function LiveMonitorConsole({
         if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN || !activeSessionId) {
           return;
         }
-        if (interactionModeRef.current !== "listening") {
-          return;
-        }
         const input = event.inputBuffer.getChannelData(0);
         const rms = calculateRms(input);
         const now = performance.now();
         if (rms > 0.018) {
           if (!speechActiveRef.current) {
             turnStartedAtRef.current = now;
+            responseStartedAtRef.current = null;
+            lastTranscriptAtRef.current = 0;
             setPipeline({
               ...DEFAULT_PIPELINE,
               stage: "Listening",
@@ -475,16 +800,19 @@ export function LiveMonitorConsole({
         } else if (
           speechActiveRef.current &&
           !utterancePendingRef.current &&
+          interactionModeRef.current === "listening" &&
+          partialTranscriptRef.current.trim() &&
+          (now - lastSpeechAtRef.current) > SILENCE_ENDPOINT_MS &&
+          (now - lastTranscriptAtRef.current) > TRANSCRIPT_SETTLE_MS
+        ) {
+          finalizeCurrentUtteranceWithText("LLM review", partialTranscriptRef.current.trim());
+        } else if (
+          speechActiveRef.current &&
+          !utterancePendingRef.current &&
+          interactionModeRef.current === "listening" &&
           (now - lastSpeechAtRef.current) > 900
         ) {
-          speechActiveRef.current = false;
-          utterancePendingRef.current = true;
-          interactionModeRef.current = "processing";
-          setPipeline((current) => ({
-            ...current,
-            stage: "Voice transcribing",
-          }));
-          currentSocket.send(JSON.stringify({ event: "transcript.final", payload: { text: "" } }));
+          finalizeCurrentUtterance("Voice transcribing");
         }
         const pcm16 = floatTo16BitPCM(downsampleBuffer(input, audioContext.sampleRate, 16000));
         currentSocket.send(
@@ -506,6 +834,7 @@ export function LiveMonitorConsole({
       processorRef.current = processor;
       setMicError("");
       setMicState("recording");
+      startBrowserTranscription();
     } catch (error) {
       setMicState("error");
       setMicError(error instanceof Error ? error.message : "Microphone access failed");
@@ -523,6 +852,7 @@ export function LiveMonitorConsole({
 
     mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
     mediaStreamRef.current = null;
+    stopBrowserTranscription();
 
     if (audioContextRef.current) {
       await audioContextRef.current.close();
@@ -535,8 +865,13 @@ export function LiveMonitorConsole({
     speechActiveRef.current = false;
     utterancePendingRef.current = false;
     interactionModeRef.current = "listening";
+    activePlaybackTokenRef.current = null;
+    invalidatedPlaybackTokensRef.current.clear();
     turnStartedAtRef.current = null;
+    responseStartedAtRef.current = null;
+    lastTranscriptAtRef.current = 0;
     updatePartialTranscript("");
+    stopActivePlayback();
 
     if (sendFinalization && socket && socket.readyState === WebSocket.OPEN && activeSessionId) {
       utterancePendingRef.current = true;
@@ -793,7 +1128,18 @@ export function LiveMonitorConsole({
   );
 }
 
-function queueSpeechPlayback(payload: Record<string, unknown>, audioContext: AudioContext | null) {
+function queueSpeechPlayback(
+  payload: Record<string, unknown>,
+  audioContext: AudioContext | null,
+  options: {
+    playbackToken: string;
+    canPlay: () => boolean;
+    onStart: () => void;
+    onFinish: () => void;
+    registerBufferSource: (source: AudioBufferSourceNode | null) => void;
+    registerHtmlAudio: (audio: HTMLAudioElement | null) => void;
+  }
+) {
   const text = String(payload.text ?? "").trim();
   const audioB64 = typeof payload.audio_b64 === "string" ? payload.audio_b64 : "";
   const contentType = typeof payload.content_type === "string" ? payload.content_type : "audio/wav";
@@ -805,9 +1151,13 @@ function queueSpeechPlayback(payload: Record<string, unknown>, audioContext: Aud
   playbackQueue = playbackQueue
     .catch(() => undefined)
     .then(async () => {
+      if (!options.canPlay()) {
+        return;
+      }
+      options.onStart();
       if (audioB64) {
         try {
-          await playBase64Audio(audioB64, contentType, audioContext);
+          await playBase64Audio(audioB64, contentType, audioContext, options.registerBufferSource, options.registerHtmlAudio);
           return;
         } catch {
           await speakText(text);
@@ -815,6 +1165,11 @@ function queueSpeechPlayback(payload: Record<string, unknown>, audioContext: Aud
         }
       }
       await speakText(text);
+    })
+    .finally(() => {
+      options.registerBufferSource(null);
+      options.registerHtmlAudio(null);
+      options.onFinish();
     });
 
   return playbackQueue;
@@ -1063,7 +1418,13 @@ function calculateRms(buffer: Float32Array) {
   return Math.sqrt(sum / buffer.length);
 }
 
-async function playBase64Audio(audioB64: string, contentType: string, audioContext: AudioContext | null) {
+async function playBase64Audio(
+  audioB64: string,
+  contentType: string,
+  audioContext: AudioContext | null,
+  registerBufferSource: (source: AudioBufferSourceNode | null) => void,
+  registerHtmlAudio: (audio: HTMLAudioElement | null) => void
+) {
   const binary = atob(audioB64);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
@@ -1075,22 +1436,26 @@ async function playBase64Audio(audioB64: string, contentType: string, audioConte
     const source = audioContext.createBufferSource();
     source.buffer = audioBuffer;
     source.connect(audioContext.destination);
+    registerBufferSource(source);
     await new Promise<void>((resolve) => {
       source.onended = () => resolve();
       source.start(0);
     });
+    registerBufferSource(null);
     return;
   }
   const blob = new Blob([bytes], { type: contentType });
   const url = URL.createObjectURL(blob);
   try {
     const audio = new Audio(url);
+    registerHtmlAudio(audio);
     await audio.play();
     await new Promise<void>((resolve) => {
       audio.onended = () => resolve();
       audio.onerror = () => resolve();
     });
   } finally {
+    registerHtmlAudio(null);
     URL.revokeObjectURL(url);
   }
 }

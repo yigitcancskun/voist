@@ -51,3 +51,60 @@ def test_partial_fraud_phrase_raises_intent_severity_early():
 
     assert decision.intent_severity >= 1.35
     assert decision.risk_score > 18
+
+
+def test_verbal_escalation_boosts_emotion_risk_from_transcript():
+    session = CallSession(emotion_score=60, consecutive_system_errors=0)
+    cache = RuntimeSettingsCache(Settings())
+    cache.set_handoff(HandoffSettingsSnapshot(
+        stt_confidence_weight=0.3,
+        emotion_delta_threshold=15,
+        max_sequential_errors=2,
+    ))
+    service = HandoffService(cache)
+
+    decision = service.evaluate(
+        session,
+        0.98,
+        "Beni hemen ustune bagla tamam mi sinirlendirme beni duzgun konus",
+    )
+
+    assert decision.emotion_risk >= 70
+    assert decision.risk_score > 25
+
+
+def test_customer_escalation_request_triggers_handoff():
+    session = CallSession(emotion_score=60, consecutive_system_errors=0)
+    cache = RuntimeSettingsCache(Settings())
+    cache.set_handoff(HandoffSettingsSnapshot(
+        stt_confidence_weight=0.3,
+        emotion_delta_threshold=15,
+        max_sequential_errors=2,
+    ))
+    service = HandoffService(cache)
+
+    decision = service.evaluate(session, 0.98, "Beni hemen ustune bagla")
+
+    assert decision.intent_severity == 2.25
+    assert decision.triggered is True
+    assert "Customer requested human escalation" in decision.reason
+
+
+def test_operator_request_variants_trigger_handoff():
+    session = CallSession(emotion_score=65, consecutive_system_errors=0)
+    cache = RuntimeSettingsCache(Settings())
+    cache.set_handoff(HandoffSettingsSnapshot(
+        stt_confidence_weight=0.3,
+        emotion_delta_threshold=15,
+        max_sequential_errors=2,
+    ))
+    service = HandoffService(cache)
+
+    for transcript in (
+        "Beni temsilciye bagla",
+        "Canli destek istiyorum hemen aktar",
+        "Insanla konusmak istiyorum",
+    ):
+        decision = service.evaluate(session, 0.99, transcript)
+        assert decision.triggered is True
+        assert decision.intent_severity == 2.25

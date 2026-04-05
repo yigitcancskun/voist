@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.core.config import Settings
 from src.db.session import create_engine, create_session_factory
 from src.services.audio_storage import AudioStorageService
+from src.services.barge_in import BargeInEngine
 from src.services.dpo_builder import DPOBuilderService
 from src.services.emotion_analyzer import EmotionAnalyzerService
 from src.services.handoff import HandoffService
@@ -33,6 +34,7 @@ class ServiceContainer:
     retrieval_service: RetrievalService
     settings_cache: RuntimeSettingsCache
     handoff_service: HandoffService
+    barge_in: BargeInEngine
     metrics_service: MetricsService
     judge_service: JudgeService
     dpo_builder: DPOBuilderService
@@ -51,6 +53,7 @@ def build_container(settings: Settings) -> ServiceContainer:
     retrieval_service = RetrievalService(settings, vector_store)
     settings_cache = RuntimeSettingsCache(settings)
     handoff_service = HandoffService(settings_cache)
+    barge_in = BargeInEngine(settings)
     metrics_service = MetricsService(settings)
     judge_service = JudgeService(llm_service, metrics_service)
     dpo_builder = DPOBuilderService()
@@ -75,6 +78,7 @@ def build_container(settings: Settings) -> ServiceContainer:
         retrieval_service=retrieval_service,
         settings_cache=settings_cache,
         handoff_service=handoff_service,
+        barge_in=barge_in,
         metrics_service=metrics_service,
         judge_service=judge_service,
         dpo_builder=dpo_builder,

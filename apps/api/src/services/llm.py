@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from openai import AsyncOpenAI
 
 from src.core.config import Settings
-from src.services.turkish_text import normalize_turkish_text
+from src.services.turkish_text import normalize_turkish_text, sanitize_voice_text
 
 
 class LLMService:
@@ -18,7 +18,7 @@ class LLMService:
 
     async def stream_response(self, transcript: str, context: str) -> AsyncIterator[str]:
         if not self._client:
-            fallback = self._fallback_response(transcript)
+            fallback = self.fallback_response(transcript)
             for token in fallback.split():
                 yield f"{token} "
             return
@@ -64,16 +64,26 @@ class LLMService:
             ],
             timeout=20.0,
         )
-        payload = json.loads(response.output_text)
-        return int(payload["score"]), normalize_turkish_text(str(payload["rationale"]))
+        try:
+            payload = json.loads(response.output_text)
+            score = int(payload["score"])
+            rationale = normalize_turkish_text(str(payload["rationale"]))
+            return score, rationale
+        except Exception:
+            score = 8 if len(assistant_response.split()) < 24 else 4
+            rationale = "Judge yanıtı çözümlenemedi. Yerel fallback değerlendirme kullanıldı."
+            return score, rationale
+
+    def fallback_response(self, transcript: str) -> str:
+        return self._fallback_response(transcript)
 
     def _fallback_response(self, transcript: str) -> str:
         text = transcript.lower()
         if "kart" in text and "calin" in text:
-            return "Kartınızı güvenceye almak için işlemi başlattım. Şimdi hızlı doğrulama ile devam edeceğim."
+            return sanitize_voice_text("Kartınızı güvenceye almak için işlemi başlattım. Şimdi hızlı doğrulama ile devam edeceğim.")
         if "acil" in text:
-            return "Durumu önceliklendiriyorum. Gerekli işlemi hemen başlatıyorum."
-        return "Talebinizi işleme aldım. Kontrol edip en hızlı şekilde devam edeceğim."
+            return sanitize_voice_text("Durumu önceliklendiriyorum. Gerekli işlemi hemen başlatıyorum.")
+        return sanitize_voice_text("Talebinizi işleme aldım. Kontrol edip en hızlı şekilde devam edeceğim.")
 
     def _system_prompt(self, context: str) -> str:
         if self.settings.agent_profile == "turkish_banking":
@@ -82,6 +92,11 @@ class LLMService:
                 "Kart çalınması, şüpheli işlem, hesap erişimi, transfer sorunu ve güvenlik çağrılarında önce riski azalt, sonra en az gerekli doğrulamayı iste. "
                 "Cevaplarını her zaman Türkçe ver. İngilizce cevap verme. "
                 "Kısa, net, sakin, güven veren ve aksiyon odaklı cevap ver. "
+                "Sen yazılı chat botu değil, sesli bir çağrı merkezi ajanısın. "
+                "Müşteriden yazmasını, metin girmesini, tuşlamasını veya ekrana bir şey yazmasını isteme. "
+                "Her zaman konuşma diliyle yanıt ver; müşteriden söylemesini iste. "
+                "Markdown kullanma. Yıldız, çift yıldız, kod işareti, başlık, kalın yazı, madde biçimlendirmesi, numaralı liste ve komut formatı kullanma. "
+                "Yanıtlarını doğal konuşma cümleleri halinde ver; listeleme, şablon, alan adı, kutu, chat, mesaj veya ekran yönlendirmesi yapma. "
                 "Müşteri panikliyse ilk cümlede kontrolün sende olduğunu hissettir. "
                 "Tamamlanmamış işlemleri olmuş gibi söyleme; başlatıldı, kontrol ediliyor, doğrulama gerekiyor gibi doğru durum dili kullan. "
                 "Her zaman doğru Türkçe karakterler kullan: ç, ğ, ı, İ, ö, ş, ü. ASCII Türkçe yazımı kullanma. "
@@ -91,6 +106,9 @@ class LLMService:
             "Türkçe konuşan bir çağrı merkezi asistanı gibi davran. "
             "Cevaplarını Türkçe ver. "
             "Kısa, net, empatik ve aksiyon odaklı cevap ver. "
+            "Sesli ajan gibi konuş. Müşteriden yazmasını isteme; söylemesini iste. "
+            "Markdown, yıldız, başlık, numaralı liste veya madde işareti kullanma. "
+            "Alan, kutu, chat, mesaj veya ekrana yazı yönlendirmesi yapma. "
             "Her zaman doğru Türkçe karakterler kullan: ç, ğ, ı, İ, ö, ş, ü. "
             "ASCII Türkçe yazımı kullanma. "
             f"RAG bağlamı:\n{context}"

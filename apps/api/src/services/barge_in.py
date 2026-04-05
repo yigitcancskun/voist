@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from threading import RLock
+from typing import Any
+
+import numpy as np
+
+from src.core.config import Settings
+
+
+@dataclass(slots=True)
+class BargeInEvent:
+    kind: str
+    timestamp_ms: int
+    vad_score: float | None = None
+    speech_score: float | None = None
+    captured_audio: bytes = b""
+
+
+@dataclass(slots=True)
+class _SessionState:
+    ring_buffer: bytearray = field(default_factory=bytearray)
+    frame_buffer: bytearray = field(default_factory=bytearray)
+    candidate_audio: bytearray = field(default_factory=bytearray)
+    positive_frames: int = 0
+    negative_frames: int = 0
+    candidate_active: bool = False
+    candidate_emitted: bool = False
+
+
+class BargeInEngine:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._sessions: dict[str, _SessionState] = {}
+        self._lock = RLock()
+        self._torch: Any | None = None
+        self._torchaudio: Any | None = None
+        self._silero_model: Any | None = None
+        self._silero_failed = False
+        self._frame_bytes = int(settings.barge_in_vad_frame_ms * 16_000 / 1000) * 2
+        self._ring_buffer_bytes = int(settings.barge_in_ring_buffer_ms * 16_000 / 1000) * 2
+        self._pre_roll_bytes = int(settings.barge_in_pre_roll_ms * 16_000 / 1000) * 2
+        self._gate2_window_bytes = int(settings.barge_in_gate2_window_ms * 16_000 / 1000) * 2
+
+    def reset_session(self, session_id: str) -> None:
+        with self._lock:
+            self._sessions.pop(session_id, None)
+
+    def process_chunk(
+        self,
+        session_id: str,
+        audio_bytes: bytes,
+        *,
+        agent_speaking: bool,
+        timestamp_ms: int,
+    ) -> list[BargeInEvent]:
+        if not audio_bytes:
+            return []
+
+        with self._lock:
+            state = self._sessions.setdefault(session_id, _SessionState())
+            state.ring_buffer.extend(audio_bytes)
+            if len(state.ring_buffer) > self._ring_buffer_bytes:
+                del state.ring_buffer[:-self._ring_buffer_bytes]
+
+            if not agent_speaking:
+                state.frame_buffer.clear()
+                state.candidate_audio.clear()
+                state.positive_frames = 0
+                state.negative_frames = 0
+                state.candidate_active = False
+                state.candidate_emitted = False
+                return []
+
+            state.frame_buffer.extend(audio_bytes)
+            events: list[BargeInEvent] = []
+
+            while len(state.frame_buffer) >= self._frame_bytes:
+                frame = bytes(state.frame_buffer[:self._frame_bytes])
+                del state.frame_buffer[:self._frame_bytes]
+                vad_score = self._vad_score(frame)
+
+                if vad_score >= self.settings.barge_in_vad_threshold:
+                    state.positive_frames += 1
+                    state.negative_frames = 0
+                else:
+                    state.negative_frames += 1
+                    if not state.candidate_active:
+                        state.positive_frames = 0
+
+                if not state.candidate_active and state.positive_frames >= self.settings.barge_in_positive_frames_required:
+                    state.candidate_active = True
+                    state.candidate_emitted = False
+                    state.candidate_audio = bytearray(state.ring_buffer[-self._pre_roll_bytes :])
+
+                if state.candidate_active:
+                    state.candidate_audio.extend(frame)
+                    if not state.candidate_emitted:
+                        events.append(BargeInEvent(kind="candidate", timestamp_ms=timestamp_ms, vad_score=vad_score))
+                        state.candidate_emitted = True
+                    if len(state.candidate_audio) >= self._gate2_window_bytes:
+                        speech_score = self._speech_score(bytes(state.candidate_audio[-self._gate2_window_bytes :]))
+                        if speech_score >= self.settings.barge_in_speech_threshold:
+                            captured = bytes(state.candidate_audio)
+                            self._clear_candidate(state)
+                            events.append(
+                                BargeInEvent(
+                                    kind="interrupt",
+                                    timestamp_ms=timestamp_ms,
+                                    vad_score=vad_score,
+                                    speech_score=speech_score,
+                                    captured_audio=captured,
+                                )
+                            )
+                            break
+
+                if state.candidate_active and state.negative_frames >= self.settings.barge_in_negative_frames_required:
+                    self._clear_candidate(state)
+                    state.positive_frames = 0
+
+            return events
+
+    def _clear_candidate(self, state: _SessionState) -> None:
+        state.candidate_audio.clear()
+        state.positive_frames = 0
+        state.negative_frames = 0
+        state.candidate_active = False
+        state.candidate_emitted = False
+
+    def _vad_score(self, audio_bytes: bytes) -> float:
+        model = self._ensure_silero_model()
+        if model is None:
+            return self._heuristic_vad_score(audio_bytes)
+
+        torch = self._get_torch()
+        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        waveform = torch.from_numpy(pcm)
+        with torch.inference_mode():
+            score = model(waveform, 16_000)
+        if hasattr(score, "item"):
+            return float(score.item())
+        return float(score)
+
+    def _speech_score(self, audio_bytes: bytes) -> float:
+        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if pcm.size == 0:
+            return 0.0
+
+        rms = float(np.sqrt(np.mean(np.square(pcm))) + 1e-8)
+        if rms < 0.008:
+            return 0.0
+
+        zero_crossings = np.abs(np.diff(np.signbit(pcm))).mean()
+        frame_size = 320
+        frame_count = max(1, pcm.size // frame_size)
+        frames = pcm[: frame_count * frame_size].reshape(frame_count, frame_size)
+        frame_rms = np.sqrt(np.mean(np.square(frames), axis=1) + 1e-8)
+        voiced_ratio = float(np.mean(frame_rms > max(0.01, rms * 0.45)))
+
+        spectrum = np.fft.rfft(pcm)
+        magnitude = np.abs(spectrum) + 1e-8
+        flatness = float(np.exp(np.mean(np.log(magnitude))) / np.mean(magnitude))
+
+        score = 0.0
+        score += min(0.35, max(0.0, (rms - 0.008) * 10))
+        score += 0.25 if 0.02 <= zero_crossings <= 0.22 else 0.05
+        score += min(0.3, voiced_ratio * 0.35)
+        score += 0.2 if flatness < 0.55 else 0.05
+        return max(0.0, min(1.0, score))
+
+    def _heuristic_vad_score(self, audio_bytes: bytes) -> float:
+        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if pcm.size == 0:
+            return 0.0
+        rms = float(np.sqrt(np.mean(np.square(pcm))) + 1e-8)
+        peak = float(np.max(np.abs(pcm)) + 1e-8)
+        zcr = float(np.abs(np.diff(np.signbit(pcm))).mean())
+        score = (min(1.0, rms / 0.04) * 0.65) + (min(1.0, peak / 0.2) * 0.2)
+        if 0.01 <= zcr <= 0.28:
+            score += 0.15
+        return max(0.0, min(1.0, score))
+
+    def _ensure_silero_model(self):
+        if self._silero_model is not None:
+            return self._silero_model
+        if self._silero_failed:
+            return None
+
+        with self._lock:
+            if self._silero_model is not None:
+                return self._silero_model
+            if self._silero_failed:
+                return None
+            try:
+                torch = self._get_torch()
+                model, _ = torch.hub.load(
+                    "snakers4/silero-vad",
+                    "silero_vad",
+                    trust_repo=True,
+                    onnx=False,
+                )
+                self._silero_model = model
+            except Exception:
+                self._silero_failed = True
+                self._silero_model = None
+        return self._silero_model
+
+    def _get_torch(self):
+        if self._torch is None:
+            import torch
+
+            self._torch = torch
+        return self._torch
