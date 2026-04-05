@@ -99,6 +99,16 @@ class PlaybackFinishedEvent(BaseModel):
     payload: PlaybackBody
 
 
+class PlaybackInterruptBody(BaseModel):
+    playback_token: str | None = None
+    transcript_preview: str | None = None
+
+
+class PlaybackInterruptEvent(BaseModel):
+    event: Literal["playback.interrupt"]
+    payload: PlaybackInterruptBody
+
+
 class OutboundEvent(BaseModel):
     type: str
     session_id: str

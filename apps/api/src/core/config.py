@@ -60,11 +60,11 @@ class Settings(BaseSettings):
     barge_in_ring_buffer_ms: int = 500
     barge_in_pre_roll_ms: int = 160
     barge_in_vad_frame_ms: int = 32
-    barge_in_vad_threshold: float = 0.6
+    barge_in_vad_threshold: float = 0.55
     barge_in_positive_frames_required: int = 2
     barge_in_negative_frames_required: int = 8
     barge_in_gate2_window_ms: int = 360
-    barge_in_speech_threshold: float = 0.8
+    barge_in_speech_threshold: float = 0.72
 
     rag_context_limit: int = 4
     bootstrap_iterations: int = 200

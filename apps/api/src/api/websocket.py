@@ -19,6 +19,7 @@ from src.schemas.session import (
     AudioChunkEvent,
     OutboundEvent,
     PlaybackFinishedEvent,
+    PlaybackInterruptEvent,
     PlaybackStartedEvent,
     SessionEndEvent,
     SessionStartEvent,
@@ -61,6 +62,29 @@ async def live_session_socket(websocket: WebSocket) -> None:
                 dead_sockets.append(socket)
         for socket in dead_sockets:
             active_sockets.discard(socket)
+
+    async def publish_barge_in(
+        session_id: str,
+        *,
+        stage: str,
+        timestamp_ms: int,
+        vad_score: float | None = None,
+        speech_score: float | None = None,
+        playback_token: str | None = None,
+    ) -> None:
+        await publish(
+            OutboundEvent(
+                type="barge_in.telemetry",
+                session_id=session_id,
+                payload={
+                    "stage": stage,
+                    "timestamp_ms": timestamp_ms,
+                    "vad_score": vad_score,
+                    "speech_score": speech_score,
+                    "playback_token": playback_token,
+                },
+            )
+        )
 
     async with container.session_factory() as db:
         try:
@@ -108,6 +132,12 @@ async def live_session_socket(websocket: WebSocket) -> None:
                             timestamp_ms=int(time.time() * 1000),
                         ):
                             if event.kind == "candidate":
+                                await publish_barge_in(
+                                    session.id,
+                                    stage="gate1_candidate",
+                                    timestamp_ms=event.timestamp_ms,
+                                    vad_score=event.vad_score,
+                                )
                                 await publish(
                                     OutboundEvent(
                                         type="system.interrupt_candidate",
@@ -118,12 +148,35 @@ async def live_session_socket(websocket: WebSocket) -> None:
                                         },
                                     )
                                 )
+                            elif event.kind == "gate2_check":
+                                await publish_barge_in(
+                                    session.id,
+                                    stage="gate2_check",
+                                    timestamp_ms=event.timestamp_ms,
+                                    vad_score=event.vad_score,
+                                )
+                            elif event.kind == "gate2_rejected":
+                                await publish_barge_in(
+                                    session.id,
+                                    stage="gate2_rejected",
+                                    timestamp_ms=event.timestamp_ms,
+                                    vad_score=event.vad_score,
+                                    speech_score=event.speech_score,
+                                )
                             elif event.kind == "interrupt":
                                 playback_token = container.orchestrator.interrupt_response(session.id)
                                 audio_buffers[session.id] = bytearray(event.captured_audio)
                                 partial_transcript_text[session.id] = ""
                                 partial_transcript_bytes[session.id] = 0
                                 partial_transcript_at[session.id] = 0.0
+                                await publish_barge_in(
+                                    session.id,
+                                    stage="interrupt_confirmed",
+                                    timestamp_ms=event.timestamp_ms,
+                                    vad_score=event.vad_score,
+                                    speech_score=event.speech_score,
+                                    playback_token=playback_token,
+                                )
                                 await publish(
                                     OutboundEvent(
                                         type="system.interrupt",
@@ -221,6 +274,26 @@ async def live_session_socket(websocket: WebSocket) -> None:
                 elif message_type == "playback.finished" and active_session_id:
                     payload = PlaybackFinishedEvent.model_validate(message)
                     container.orchestrator.mark_playback_finished(active_session_id, payload.payload.playback_token)
+
+                elif message_type == "playback.interrupt" and active_session_id:
+                    payload = PlaybackInterruptEvent.model_validate(message)
+                    session = await db.get(CallSession, active_session_id)
+                    if not session:
+                        continue
+                    playback_token = container.orchestrator.interrupt_response(active_session_id)
+                    await publish(
+                        OutboundEvent(
+                            type="system.interrupt",
+                            session_id=active_session_id,
+                            payload={
+                                "timestamp_ms": int(time.time() * 1000),
+                                "reason": "browser_stt_barge_in",
+                                "speech_score": 1.0,
+                                "playback_token": playback_token or payload.payload.playback_token,
+                                "transcript_preview": payload.payload.transcript_preview or "",
+                            },
+                        )
+                    )
 
                 elif message_type == "transcript.partial" and active_session_id:
                     payload = TranscriptPartialEvent.model_validate(message)

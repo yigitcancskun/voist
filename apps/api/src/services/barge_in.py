@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any
@@ -27,6 +28,8 @@ class _SessionState:
     negative_frames: int = 0
     candidate_active: bool = False
     candidate_emitted: bool = False
+    gate2_checked: bool = False
+    gate2_rejected_emitted: bool = False
 
 
 class BargeInEngine:
@@ -38,6 +41,12 @@ class BargeInEngine:
         self._torchaudio: Any | None = None
         self._silero_model: Any | None = None
         self._silero_failed = False
+        self._onnxruntime: Any | None = None
+        self._hf_hub_download: Any | None = None
+        self._yamnet_session: Any | None = None
+        self._yamnet_input_name: str | None = None
+        self._yamnet_speech_indexes: list[int] = []
+        self._yamnet_failed = False
         self._frame_bytes = int(settings.barge_in_vad_frame_ms * 16_000 / 1000) * 2
         self._ring_buffer_bytes = int(settings.barge_in_ring_buffer_ms * 16_000 / 1000) * 2
         self._pre_roll_bytes = int(settings.barge_in_pre_roll_ms * 16_000 / 1000) * 2
@@ -100,6 +109,9 @@ class BargeInEngine:
                         events.append(BargeInEvent(kind="candidate", timestamp_ms=timestamp_ms, vad_score=vad_score))
                         state.candidate_emitted = True
                     if len(state.candidate_audio) >= self._gate2_window_bytes:
+                        if not state.gate2_checked:
+                            events.append(BargeInEvent(kind="gate2_check", timestamp_ms=timestamp_ms, vad_score=vad_score))
+                            state.gate2_checked = True
                         speech_score = self._speech_score(bytes(state.candidate_audio[-self._gate2_window_bytes :]))
                         if speech_score >= self.settings.barge_in_speech_threshold:
                             captured = bytes(state.candidate_audio)
@@ -114,6 +126,16 @@ class BargeInEngine:
                                 )
                             )
                             break
+                        if not state.gate2_rejected_emitted:
+                            events.append(
+                                BargeInEvent(
+                                    kind="gate2_rejected",
+                                    timestamp_ms=timestamp_ms,
+                                    vad_score=vad_score,
+                                    speech_score=speech_score,
+                                )
+                            )
+                            state.gate2_rejected_emitted = True
 
                 if state.candidate_active and state.negative_frames >= self.settings.barge_in_negative_frames_required:
                     self._clear_candidate(state)
@@ -127,6 +149,8 @@ class BargeInEngine:
         state.negative_frames = 0
         state.candidate_active = False
         state.candidate_emitted = False
+        state.gate2_checked = False
+        state.gate2_rejected_emitted = False
 
     def _vad_score(self, audio_bytes: bytes) -> float:
         model = self._ensure_silero_model()
@@ -143,6 +167,10 @@ class BargeInEngine:
         return float(score)
 
     def _speech_score(self, audio_bytes: bytes) -> float:
+        yamnet_score = self._yamnet_speech_score(audio_bytes)
+        if yamnet_score is not None:
+            return yamnet_score
+
         pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         if pcm.size == 0:
             return 0.0
@@ -168,6 +196,28 @@ class BargeInEngine:
         score += min(0.3, voiced_ratio * 0.35)
         score += 0.2 if flatness < 0.55 else 0.05
         return max(0.0, min(1.0, score))
+
+    def _yamnet_speech_score(self, audio_bytes: bytes) -> float | None:
+        session = self._ensure_yamnet_session()
+        if session is None or self._yamnet_input_name is None or not self._yamnet_speech_indexes:
+            return None
+
+        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        if pcm.size == 0:
+            return 0.0
+
+        try:
+            outputs = session.run(None, {self._yamnet_input_name: pcm})
+        except Exception:
+            self._yamnet_failed = True
+            self._yamnet_session = None
+            return None
+
+        scores = outputs[0]
+        if scores.ndim != 2 or scores.shape[1] <= max(self._yamnet_speech_indexes):
+            return None
+        speech_scores = scores[:, self._yamnet_speech_indexes]
+        return float(np.max(speech_scores))
 
     def _heuristic_vad_score(self, audio_bytes: bytes) -> float:
         pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
@@ -206,9 +256,77 @@ class BargeInEngine:
                 self._silero_model = None
         return self._silero_model
 
+    def _ensure_yamnet_session(self):
+        if self._yamnet_session is not None:
+            return self._yamnet_session
+        if self._yamnet_failed:
+            return None
+
+        with self._lock:
+            if self._yamnet_session is not None:
+                return self._yamnet_session
+            if self._yamnet_failed:
+                return None
+            try:
+                ort = self._get_onnxruntime()
+                hf_hub_download = self._get_hf_hub_download()
+                model_path = hf_hub_download("jafet21/yamnetonnx", "yamnet.onnx")
+                class_map_path = hf_hub_download("jafet21/yamnetonnx", "yamnet_class_map.csv")
+                session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+                self._yamnet_session = session
+                self._yamnet_input_name = session.get_inputs()[0].name
+                self._yamnet_speech_indexes = self._load_yamnet_speech_indexes(class_map_path)
+                if not self._yamnet_speech_indexes:
+                    self._yamnet_failed = True
+                    self._yamnet_session = None
+            except Exception:
+                self._yamnet_failed = True
+                self._yamnet_session = None
+        return self._yamnet_session
+
+    def _load_yamnet_speech_indexes(self, class_map_path: str) -> list[int]:
+        speech_keywords = (
+            "speech",
+            "conversation",
+            "narration",
+            "monologue",
+            "babbling",
+            "shout",
+            "bellow",
+            "whoop",
+            "yell",
+            "whisper",
+            "scream",
+        )
+        indexes: list[int] = []
+        with open(class_map_path, newline="", encoding="utf-8") as csv_file:
+            reader = csv.reader(csv_file)
+            next(reader, None)
+            for row in reader:
+                if len(row) < 3:
+                    continue
+                label = row[2].strip().lower()
+                if any(keyword in label for keyword in speech_keywords):
+                    indexes.append(int(row[0]))
+        return indexes
+
     def _get_torch(self):
         if self._torch is None:
             import torch
 
             self._torch = torch
         return self._torch
+
+    def _get_onnxruntime(self):
+        if self._onnxruntime is None:
+            import onnxruntime
+
+            self._onnxruntime = onnxruntime
+        return self._onnxruntime
+
+    def _get_hf_hub_download(self):
+        if self._hf_hub_download is None:
+            from huggingface_hub import hf_hub_download
+
+            self._hf_hub_download = hf_hub_download
+        return self._hf_hub_download
