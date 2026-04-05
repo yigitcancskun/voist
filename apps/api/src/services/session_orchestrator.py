@@ -21,19 +21,6 @@ from src.services.vector_store import VectorStoreService
 EventPublisher = Callable[[OutboundEvent], Awaitable[None]]
 logger = logging.getLogger(__name__)
 
-
-def build_risk_payload(decision, reason: str | None = None) -> dict[str, float | str | bool]:
-    return {
-        "risk_score": round(decision.risk_score, 2),
-        "emotion_risk": round(decision.emotion_risk, 2),
-        "stt_risk": round(decision.stt_risk, 2),
-        "error_risk": round(decision.error_risk, 2),
-        "intent_severity": round(decision.intent_severity, 2),
-        "triggered": decision.triggered,
-        "reason": reason or decision.reason or "",
-    }
-
-
 def build_tts_payload(utterance) -> dict[str, str]:
     payload: dict[str, str] = {
         "provider": utterance.provider,
@@ -97,16 +84,9 @@ class SessionOrchestrator:
             text=transcript,
             created_at=user_turn.created_at.isoformat() if user_turn.created_at else "",
         )
-        decision = self.handoff_service.evaluate(session, stt_confidence, transcript)
-        await publish(
-            OutboundEvent(
-                type="risk.update",
-                session_id=session.id,
-                payload=build_risk_payload(decision),
-            )
-        )
+        decision = self.handoff_service.evaluate(transcript)
         if decision.triggered:
-            await self._trigger_handoff(db, session, decision.reason or "handoff", publish, decision)
+            await self._trigger_handoff(db, session, decision.reason or "handoff", publish)
             await db.flush()
             return user_turn
 
@@ -122,11 +102,11 @@ class SessionOrchestrator:
                 raise
         except TimeoutError:
             session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
-            decision = self.handoff_service.evaluate(session, stt_confidence, transcript)
+            decision = self.handoff_service.evaluate(transcript)
             if decision.triggered:
                 if not main_task.done():
                     main_task.cancel()
-                await self._trigger_handoff(db, session, decision.reason or "LLM timeout", publish, decision)
+                await self._trigger_handoff(db, session, decision.reason or "LLM timeout", publish)
         except Exception as exc:
             session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
             db.add(
@@ -136,9 +116,9 @@ class SessionOrchestrator:
                     payload={"error": str(exc)},
                 )
             )
-            decision = self.handoff_service.evaluate(session, stt_confidence, transcript)
+            decision = self.handoff_service.evaluate(transcript)
             if decision.triggered:
-                await self._trigger_handoff(db, session, decision.reason or "System error", publish, decision)
+                await self._trigger_handoff(db, session, decision.reason or "System error", publish)
             else:
                 raise
         finally:
@@ -309,7 +289,6 @@ class SessionOrchestrator:
         session: CallSession,
         reason: str,
         publish: EventPublisher,
-        decision=None,
     ) -> None:
         if session.state == SessionState.HANDOFF_TRIGGERED:
             return
@@ -355,7 +334,6 @@ class SessionOrchestrator:
                     "route": "handoff",
                     "playback_token": playback_token,
                     **build_tts_payload(utterance),
-                    **(build_risk_payload(decision, reason) if decision is not None else {}),
                 },
             )
         )

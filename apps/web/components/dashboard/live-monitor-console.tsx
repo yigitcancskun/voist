@@ -1,25 +1,27 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
   AiChat02Icon,
   AiVoiceIcon,
-  Alert02Icon,
-  BubbleChatAddIcon,
   StopLossOrderIcon,
 } from "@hugeicons/core-free-icons";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Textarea } from "@/components/ui/textarea";
-import type { LiveWorkspaceTurn, RiskBreakdown, SessionDetail, SessionSummary, SocketEvent } from "@/lib/types";
+import type { LiveWorkspaceTurn, SessionDetail, SessionSummary, SocketEvent } from "@/lib/types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE_URL ?? "ws://localhost:8000";
-const SILENCE_ENDPOINT_MS = 450;
-const TRANSCRIPT_SETTLE_MS = 180;
+const SILENCE_ENDPOINT_MS = 420;
+const TRANSCRIPT_SETTLE_MS = 140;
+const PARTIAL_STABILITY_COMMIT_MS = 380;
+const MAX_WAIT_AFTER_LAST_SPEECH_MS = 900;
+const EARLY_COMMIT_SETTLE_MS = 120;
+const EARLY_COMMIT_STABILITY_MS = 220;
+const NO_WORD_GROWTH_COMMIT_MS = 1500;
 const INTERRUPT_IDLE_PROMPT_MS = 2800;
 const INTERRUPT_IDLE_PROMPT_TEXT = "Evet, sizi dinliyorum.";
 const INTERRUPT_PHRASES = [
@@ -29,26 +31,40 @@ const INTERRUPT_PHRASES = [
   "bir dakika",
   "temsilciye bagla",
   "temsilciye bağla",
+  "temsilciye baglan",
+  "temsilciye bağlan",
   "ustune bagla",
   "üstüne bağla",
+  "canliya bagla",
+  "canlıya bağla",
+  "temsilci istiyorum",
+  "musteri temsilcisine bagla",
+  "müşteri temsilcisine bağla",
+  "musteri temsilcisine baglan",
+  "müşteri temsilcisine bağlan",
+  "beni temsilciye aktar",
+  "beni canliya aktar",
   "operatore bagla",
   "operatöre bağla",
   "yanlis",
   "yanlış",
 ];
-
-const DEFAULT_RISK: RiskBreakdown = {
-  risk_score: 0,
-  emotion_risk: 0,
-  stt_risk: 0,
-  error_risk: 0,
-  intent_severity: 1,
-  triggered: false,
-  reason: "",
-};
+const EARLY_COMMIT_PHRASES = [
+  ...INTERRUPT_PHRASES,
+  "evet",
+  "hayir",
+  "hayır",
+  "tamam",
+  "olur",
+  "iptal",
+  "baglan",
+  "bağlan",
+  "aktar",
+];
 
 type PipelineState = {
   stage: string;
+  endpointDecision: string;
   turnStartedAt: number | null;
   sttPartialMs: number | null;
   sttFinalMs: number | null;
@@ -119,6 +135,7 @@ declare global {
 
 const DEFAULT_PIPELINE: PipelineState = {
   stage: "Idle",
+  endpointDecision: "Waiting",
   turnStartedAt: null,
   sttPartialMs: null,
   sttFinalMs: null,
@@ -155,11 +172,9 @@ let playbackQueue: Promise<void> = Promise.resolve();
 export function LiveMonitorConsole({
   initialSessions,
   initialDetail,
-  mode = "monitor",
 }: {
   initialSessions: SessionSummary[];
   initialDetail: SessionDetail | null;
-  mode?: "monitor" | "rtc";
 }) {
   const [sessions, setSessions] = useState(initialSessions);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(initialDetail?.session.id ?? initialSessions[0]?.id ?? null);
@@ -167,12 +182,10 @@ export function LiveMonitorConsole({
     initialDetail?.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })) ?? []
   );
   const [partialTranscript, setPartialTranscript] = useState("");
-  const [risk, setRisk] = useState<RiskBreakdown>(DEFAULT_RISK);
   const [pipeline, setPipeline] = useState<PipelineState>(DEFAULT_PIPELINE);
   const [bargeIn, setBargeIn] = useState<BargeInTelemetry>(DEFAULT_BARGE_IN);
   const [audioProcessing, setAudioProcessing] = useState<AudioProcessingState>(DEFAULT_AUDIO_PROCESSING);
   const [connectionState, setConnectionState] = useState<"Ready" | "Reconnecting...">("Reconnecting...");
-  const [composerValue, setComposerValue] = useState("");
   const [micState, setMicState] = useState<"idle" | "recording" | "error">("idle");
   const [micError, setMicError] = useState("");
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
@@ -182,8 +195,13 @@ export function LiveMonitorConsole({
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   const partialTranscriptRef = useRef("");
   const turnStartedAtRef = useRef<number | null>(null);
+  const endpointDecisionRef = useRef(DEFAULT_PIPELINE.endpointDecision);
   const responseStartedAtRef = useRef<number | null>(null);
   const lastTranscriptAtRef = useRef<number>(0);
+  const lastStableTranscriptAtRef = useRef<number>(0);
+  const lastPartialSignatureRef = useRef("");
+  const lastWordGrowthAtRef = useRef<number>(0);
+  const lastWordSnapshotRef = useRef("");
   const mountedRef = useRef(true);
   const speechRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const speechRecognitionActiveRef = useRef(false);
@@ -202,17 +220,21 @@ export function LiveMonitorConsole({
   const activeHtmlAudioRef = useRef<HTMLAudioElement | null>(null);
   const localInterruptTriggeredRef = useRef(false);
   const interruptIdleTimerRef = useRef<number | null>(null);
+  const stabilityCommitTimerRef = useRef<number | null>(null);
+  const silenceCommitTimerRef = useRef<number | null>(null);
+  const hardCommitTimerRef = useRef<number | null>(null);
 
-  const selectedSession = sessions.find((session) => session.id === selectedSessionId) ?? initialDetail?.session ?? null;
-  const riskProgress = Math.min(100, Math.max(0, risk.risk_score));
   const isOnline = connectionState === "Ready";
   const liveStatusLabel = getLiveStatusLabel(micState, pipeline.stage);
   const liveStatusLatency = getLiveStatusLatency(pipeline);
-  const isRtcMode = mode === "rtc";
 
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    endpointDecisionRef.current = pipeline.endpointDecision;
+  }, [pipeline.endpointDecision]);
 
   function updatePartialTranscript(value: string) {
     partialTranscriptRef.current = value;
@@ -250,6 +272,87 @@ export function LiveMonitorConsole({
       window.clearTimeout(interruptIdleTimerRef.current);
       interruptIdleTimerRef.current = null;
     }
+  }
+
+  function clearEndpointTimers() {
+    if (stabilityCommitTimerRef.current !== null) {
+      window.clearTimeout(stabilityCommitTimerRef.current);
+      stabilityCommitTimerRef.current = null;
+    }
+    if (silenceCommitTimerRef.current !== null) {
+      window.clearTimeout(silenceCommitTimerRef.current);
+      silenceCommitTimerRef.current = null;
+    }
+    if (hardCommitTimerRef.current !== null) {
+      window.clearTimeout(hardCommitTimerRef.current);
+      hardCommitTimerRef.current = null;
+    }
+  }
+
+  function scheduleEndpointTimers(text: string) {
+    const normalizedText = text.trim();
+    clearEndpointTimers();
+    if (!normalizedText || utterancePendingRef.current) {
+      return;
+    }
+
+    const activeSignature = normalizeForSpeech(normalizedText);
+    const stabilityDelay = getStabilityCommitMs(normalizedText);
+    const silenceDelay = getSilenceCommitMs(normalizedText);
+    const noWordGrowthDelay = getNoWordGrowthCommitMs(normalizedText);
+
+    stabilityCommitTimerRef.current = window.setTimeout(() => {
+      stabilityCommitTimerRef.current = null;
+      if (
+        utterancePendingRef.current ||
+        interactionModeRef.current === "speaking" ||
+        interactionModeRef.current === "interrupt_candidate" ||
+        normalizeForSpeech(partialTranscriptRef.current) !== activeSignature ||
+        normalizeForSpeech(lastPartialSignatureRef.current) !== activeSignature
+      ) {
+        return;
+      }
+      commitCurrentUtterance(
+        "LLM review",
+        partialTranscriptRef.current.trim(),
+        getStabilityCommitLabel(partialTranscriptRef.current)
+      );
+    }, stabilityDelay);
+
+    silenceCommitTimerRef.current = window.setTimeout(() => {
+      silenceCommitTimerRef.current = null;
+      if (
+        utterancePendingRef.current ||
+        interactionModeRef.current === "speaking" ||
+        interactionModeRef.current === "interrupt_candidate" ||
+        normalizeForSpeech(partialTranscriptRef.current) !== activeSignature
+      ) {
+        return;
+      }
+      commitCurrentUtterance(
+        "LLM review",
+        partialTranscriptRef.current.trim(),
+        getSilenceCommitLabel(partialTranscriptRef.current)
+      );
+    }, silenceDelay + TRANSCRIPT_SETTLE_MS);
+
+    hardCommitTimerRef.current = window.setTimeout(() => {
+      hardCommitTimerRef.current = null;
+      if (
+        utterancePendingRef.current ||
+        interactionModeRef.current === "speaking" ||
+        interactionModeRef.current === "interrupt_candidate"
+      ) {
+        return;
+      }
+      const currentText = partialTranscriptRef.current.trim();
+      if (!currentText) {
+        return;
+      }
+      if ((performance.now() - lastWordGrowthAtRef.current) >= noWordGrowthDelay) {
+        commitCurrentUtterance("LLM review", currentText, getNoWordGrowthCommitLabel(currentText));
+      }
+    }, noWordGrowthDelay);
   }
 
   function scheduleInterruptIdlePrompt() {
@@ -322,16 +425,6 @@ export function LiveMonitorConsole({
       activePlaybackTokenRef.current = null;
     }
   }
-
-  const statusTone = useMemo(() => {
-    if (risk.triggered) {
-      return "border-destructive/40 bg-destructive/10 text-destructive";
-    }
-    if (risk.risk_score >= 75) {
-      return "border-amber-400/50 bg-amber-100/70 text-amber-900";
-    }
-    return "border-emerald-300/60 bg-emerald-100/70 text-emerald-900";
-  }, [risk]);
 
   function updateBargeInTelemetry(payload: Record<string, unknown>) {
     const stage = String(payload.stage ?? "Idle");
@@ -423,11 +516,25 @@ export function LiveMonitorConsole({
         setPipeline((current) => ({
           ...current,
           stage: "LLM review",
+          endpointDecision: current.endpointDecision,
           sttFinalMs,
+          prefixMs: null,
+          firstTokenMs: null,
+          totalMs: null,
+          backendFirstTokenMs: null,
+          backendTotalMs: null,
+          ttsProvider: "-",
+          ttsMode: "-",
         }));
         updatePartialTranscript("");
         if (text) {
-          setTurns((current) => [...current, makeTurn("USER", "stt", text, { latencyMs: sttFinalMs, phaseLabel: "STT final" })]);
+          setTurns((current) => [
+            ...current,
+            makeTurn("USER", "stt", text, {
+              latencyMs: sttFinalMs,
+              phaseLabel: endpointDecisionRef.current === "Waiting" ? "STT final" : endpointDecisionRef.current,
+            }),
+          ]);
         }
         return;
       }
@@ -461,6 +568,7 @@ export function LiveMonitorConsole({
         setPipeline((current) => ({
           ...current,
           stage: "Playing reply",
+          endpointDecision: "Waiting",
           prefixMs,
           ttsProvider: String(incoming.payload.provider ?? current.ttsProvider),
           ttsMode: incoming.payload.audio_b64 ? "Avaz2 audio" : "Browser fallback",
@@ -548,6 +656,7 @@ export function LiveMonitorConsole({
         setPipeline((current) => ({
           ...current,
           stage: "Playing reply",
+          endpointDecision: "Waiting",
           totalMs,
           backendFirstTokenMs: Number(incoming.payload.latency_ms ?? current.backendFirstTokenMs ?? 0),
           backendTotalMs: Number(incoming.payload.total_latency_ms ?? current.backendTotalMs ?? 0),
@@ -556,10 +665,6 @@ export function LiveMonitorConsole({
         }));
         setTurns((current) => finalizeAssistant(current, text, { latencyMs: totalMs, phaseLabel: "LLM + TTS" }));
         return;
-      }
-
-      if (incoming.type === "risk.update" || incoming.type === "handoff.triggered") {
-        setRisk(normalizeRisk(incoming.payload));
       }
 
       if (incoming.type === "system.interrupt_candidate") {
@@ -620,6 +725,7 @@ export function LiveMonitorConsole({
         setPipeline((current) => ({
           ...current,
           stage: "Playing reply",
+          endpointDecision: "Waiting",
           ttsProvider: String(incoming.payload.provider ?? current.ttsProvider),
           ttsMode: incoming.payload.audio_b64 ? "Avaz2 audio" : "Browser fallback",
         }));
@@ -627,7 +733,6 @@ export function LiveMonitorConsole({
         setSessions((current) =>
           upsertSession(current, incoming.session_id, {
             state: "HANDOFF_TRIGGERED",
-            handoff_reason: String(incoming.payload.reason ?? ""),
           })
         );
       }
@@ -735,11 +840,11 @@ export function LiveMonitorConsole({
     selectedSessionIdRef.current = sessionId;
     setTurns([]);
     updatePartialTranscript("");
-    setComposerValue("");
-    setRisk(DEFAULT_RISK);
     turnStartedAtRef.current = null;
     responseStartedAtRef.current = null;
     lastTranscriptAtRef.current = 0;
+    lastStableTranscriptAtRef.current = 0;
+    lastPartialSignatureRef.current = "";
     setPipeline({ ...DEFAULT_PIPELINE, stage: "Listening" });
     setBargeIn(DEFAULT_BARGE_IN);
     utterancePendingRef.current = false;
@@ -752,9 +857,6 @@ export function LiveMonitorConsole({
     setSessions((current) =>
       upsertSession(current, sessionId, {
         state: "LIVE",
-        emotion_score: 50,
-        latest_emotion_delta: 0,
-        handoff_reason: null,
         started_at: new Date().toISOString(),
       })
     );
@@ -778,36 +880,13 @@ export function LiveMonitorConsole({
       selectedSessionIdRef.current = sessionId;
       setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })));
       updatePartialTranscript("");
-      setComposerValue("");
       setPipeline(DEFAULT_PIPELINE);
       setBargeIn(DEFAULT_BARGE_IN);
-      setRisk((current) => ({ ...DEFAULT_RISK, reason: detail.session.handoff_reason ?? current.reason }));
     } catch {
       setMicError("Failed to load session history.");
     } finally {
       setLoadingSessionId(null);
     }
-  }
-
-  function sendTurn() {
-    const socket = socketRef.current;
-    const text = composerValue.trim();
-    if (!socket || socket.readyState !== WebSocket.OPEN || !selectedSessionId || !text) {
-      return;
-    }
-    firstTokenSeenRef.current = false;
-    interactionModeRef.current = "processing";
-    const turnStartedAt = performance.now();
-    turnStartedAtRef.current = turnStartedAt;
-    responseStartedAtRef.current = turnStartedAt;
-    setPipeline({
-      ...DEFAULT_PIPELINE,
-      stage: "LLM review",
-      turnStartedAt,
-    });
-    utterancePendingRef.current = true;
-    socket.send(JSON.stringify({ event: "transcript.final", payload: { text } }));
-    setComposerValue("");
   }
 
   function finalizeCurrentUtterance(stage: string) {
@@ -821,6 +900,7 @@ export function LiveMonitorConsole({
       return;
     }
     clearInterruptIdlePrompt();
+    clearEndpointTimers();
     speechActiveRef.current = false;
     utterancePendingRef.current = true;
     interactionModeRef.current = "processing";
@@ -830,6 +910,14 @@ export function LiveMonitorConsole({
       stage,
     }));
     currentSocket.send(JSON.stringify({ event: "transcript.final", payload: { text } }));
+  }
+
+  function commitCurrentUtterance(stage: string, text: string, endpointDecision: string) {
+    setPipeline((current) => ({
+      ...current,
+      endpointDecision,
+    }));
+    finalizeCurrentUtteranceWithText(stage, text);
   }
 
   function startBrowserTranscription() {
@@ -867,7 +955,17 @@ export function LiveMonitorConsole({
         if (!turnStartedAtRef.current) {
           turnStartedAtRef.current = performance.now();
         }
-        lastTranscriptAtRef.current = performance.now();
+        const now = performance.now();
+        lastTranscriptAtRef.current = now;
+        const normalizedPartial = normalizeForSpeech(partialText);
+        if (partialText !== lastPartialSignatureRef.current) {
+          lastPartialSignatureRef.current = partialText;
+          lastStableTranscriptAtRef.current = now;
+        }
+        if (didWordGrowthOccur(lastWordSnapshotRef.current, normalizedPartial)) {
+          lastWordSnapshotRef.current = normalizedPartial;
+          lastWordGrowthAtRef.current = now;
+        }
         const strongInterrupt = shouldTriggerSpeechInterrupt(partialText);
         if (speakingMode && !localInterruptTriggeredRef.current) {
           if (!strongInterrupt) {
@@ -888,6 +986,18 @@ export function LiveMonitorConsole({
           sttPartialMs,
         }));
         updatePartialTranscript(partialText);
+        scheduleEndpointTimers(partialText);
+
+        if (
+          !speakingMode &&
+          !utterancePendingRef.current &&
+          shouldEarlyCommitTranscript(partialText) &&
+          (performance.now() - lastStableTranscriptAtRef.current) > EARLY_COMMIT_STABILITY_MS &&
+          (performance.now() - lastTranscriptAtRef.current) > EARLY_COMMIT_SETTLE_MS
+        ) {
+          commitCurrentUtterance("LLM review", partialText, "Intent commit");
+          return;
+        }
       }
 
       if (finalText.trim()) {
@@ -896,12 +1006,19 @@ export function LiveMonitorConsole({
         }
         clearInterruptIdlePrompt();
         const sttFinalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
+        lastPartialSignatureRef.current = "";
+        lastStableTranscriptAtRef.current = 0;
+        lastWordSnapshotRef.current = "";
+        lastWordGrowthAtRef.current = 0;
+        clearEndpointTimers();
         setPipeline((current) => ({
           ...current,
           stage: "LLM review",
           sttFinalMs,
         }));
-        finalizeCurrentUtteranceWithText("LLM review", finalText.trim());
+        if (!utterancePendingRef.current) {
+          commitCurrentUtterance("LLM review", finalText.trim(), "Browser final");
+        }
       }
     };
     recognition.onerror = (event) => {
@@ -977,11 +1094,16 @@ export function LiveMonitorConsole({
         const input = event.inputBuffer.getChannelData(0);
         const rms = calculateRms(input);
         const now = performance.now();
+        const partialText = partialTranscriptRef.current.trim();
+        const silenceCommitMs = getSilenceCommitMs(partialText);
+        const stabilityCommitMs = getStabilityCommitMs(partialText);
         if (rms > 0.018) {
           if (!speechActiveRef.current) {
             turnStartedAtRef.current = now;
             responseStartedAtRef.current = null;
             lastTranscriptAtRef.current = 0;
+            lastWordGrowthAtRef.current = now;
+            lastWordSnapshotRef.current = "";
             setPipeline({
               ...DEFAULT_PIPELINE,
               stage: "Listening",
@@ -995,18 +1117,31 @@ export function LiveMonitorConsole({
           !utterancePendingRef.current &&
           interactionModeRef.current !== "speaking" &&
           interactionModeRef.current !== "interrupt_candidate" &&
-          partialTranscriptRef.current.trim() &&
-          (now - lastSpeechAtRef.current) > SILENCE_ENDPOINT_MS &&
+          partialText &&
+          (now - lastSpeechAtRef.current) > silenceCommitMs &&
           (now - lastTranscriptAtRef.current) > TRANSCRIPT_SETTLE_MS
         ) {
-          finalizeCurrentUtteranceWithText("LLM review", partialTranscriptRef.current.trim());
+          commitCurrentUtterance("LLM review", partialText, getSilenceCommitLabel(partialText));
+        } else if (
+          !utterancePendingRef.current &&
+          interactionModeRef.current !== "speaking" &&
+          interactionModeRef.current !== "interrupt_candidate" &&
+          partialText &&
+          lastStableTranscriptAtRef.current > 0 &&
+          (now - lastStableTranscriptAtRef.current) > stabilityCommitMs
+        ) {
+          commitCurrentUtterance("LLM review", partialText, getStabilityCommitLabel(partialText));
         } else if (
           speechActiveRef.current &&
           !utterancePendingRef.current &&
           interactionModeRef.current !== "speaking" &&
           interactionModeRef.current !== "interrupt_candidate" &&
-          (now - lastSpeechAtRef.current) > 900
+          (now - lastSpeechAtRef.current) > MAX_WAIT_AFTER_LAST_SPEECH_MS
         ) {
+          setPipeline((current) => ({
+            ...current,
+            endpointDecision: "Silence timeout",
+          }));
           finalizeCurrentUtterance("Voice transcribing");
         }
         const pcm16 = floatTo16BitPCM(downsampleBuffer(input, audioContext.sampleRate, 16000));
@@ -1057,8 +1192,8 @@ export function LiveMonitorConsole({
     if (micState !== "error") {
       setMicState("idle");
     }
-    setAudioProcessing(DEFAULT_AUDIO_PROCESSING);
     clearInterruptIdlePrompt();
+    clearEndpointTimers();
     speechActiveRef.current = false;
     utterancePendingRef.current = false;
     interactionModeRef.current = "listening";
@@ -1067,6 +1202,10 @@ export function LiveMonitorConsole({
     turnStartedAtRef.current = null;
     responseStartedAtRef.current = null;
     lastTranscriptAtRef.current = 0;
+    lastStableTranscriptAtRef.current = 0;
+    lastPartialSignatureRef.current = "";
+    lastWordGrowthAtRef.current = 0;
+    lastWordSnapshotRef.current = "";
     updatePartialTranscript("");
     stopActivePlayback();
 
@@ -1081,10 +1220,8 @@ export function LiveMonitorConsole({
     <div className="rounded-[2.25rem] border border-border/70 bg-card/80 p-6 shadow-sm backdrop-blur">
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-4xl font-semibold tracking-tight text-foreground">{isRtcMode ? "RTC" : "Live Monitor"}</h1>
-          {isRtcMode ? (
-            <p className="mt-2 text-sm text-muted-foreground">Real-time conversation workspace for barge-in validation.</p>
-          ) : null}
+          <h1 className="text-4xl font-semibold tracking-tight text-foreground">RTC</h1>
+          <p className="mt-2 text-sm text-muted-foreground">Real-time conversation workspace for barge-in validation.</p>
         </div>
         <Button
           type="button"
@@ -1104,18 +1241,16 @@ export function LiveMonitorConsole({
         </Button>
       </div>
 
-      <div className={`mt-6 rounded-[2rem] border p-8 shadow-sm transition ${risk.triggered ? "border-destructive/40 bg-destructive/5 ring-2 ring-destructive/20" : "border-border/70 bg-background/70"}`}>
+      <div className="mt-6 rounded-[2rem] border border-border/70 bg-background/70 p-8 shadow-sm transition">
         <div className="flex items-start gap-6">
           <div className="space-y-4">
             <div className="space-y-2">
               <h2 className="text-6xl font-semibold leading-none tracking-tight text-foreground">
-                {isRtcMode ? "Interrupt the agent in real time" : "Start the conversation here"}
+                Interrupt the agent in real time
               </h2>
-              {isRtcMode ? (
-                <p className="max-w-2xl text-base text-muted-foreground">
-                  Speak over the agent. Track Gate 1, Gate 2, interrupt confirmation, STT, and reply generation from one surface.
-                </p>
-              ) : null}
+              <p className="max-w-2xl text-base text-muted-foreground">
+                Speak over the agent. Track Gate 1, Gate 2, interrupt confirmation, STT, and reply generation from one surface.
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-3">
               {micState === "recording" ? (
@@ -1139,8 +1274,7 @@ export function LiveMonitorConsole({
         </div>
       </div>
 
-      <div className={`mt-6 grid gap-6 ${isRtcMode ? "xl:grid-cols-[minmax(0,1.35fr)_24rem]" : "xl:grid-cols-[18rem_minmax(0,1.3fr)_22rem]"}`}>
-        {!isRtcMode ? (
+      <div className="mt-6 grid gap-6 xl:grid-cols-[18rem_minmax(0,1.3fr)_24rem]">
         <div className="rounded-[2rem] border border-border/70 bg-background/65 p-4">
           <div className="flex items-center justify-between gap-3">
             <div>
@@ -1181,7 +1315,6 @@ export function LiveMonitorConsole({
             </div>
           </ScrollArea>
         </div>
-        ) : null}
 
         <div className="rounded-[2rem] border border-border/70 bg-background/65 p-6">
           <div className="mb-4 flex items-center justify-between gap-3">
@@ -1189,25 +1322,9 @@ export function LiveMonitorConsole({
               <p className="text-lg font-semibold text-foreground">Live chat</p>
               <p className="text-sm text-muted-foreground">Real-time customer and banking agent messages.</p>
             </div>
-            <Badge variant="outline" className={`rounded-full px-4 py-2 text-sm ${statusTone}`}>
-              {risk.triggered ? "Triggered" : risk.risk_score >= 75 ? "At threshold" : "Stable"}
+            <Badge variant="outline" className="rounded-full px-4 py-2 text-sm border-emerald-300/60 bg-emerald-100/70 text-emerald-900">
+              Active
             </Badge>
-          </div>
-
-          <div className="mb-4 rounded-[1.5rem] border border-border/70 bg-card/70 p-4">
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <p className="text-sm font-medium text-foreground">Type a customer message</p>
-              <Button variant="outline" className="rounded-full" onClick={sendTurn} disabled={!selectedSessionId || !composerValue.trim()}>
-                <HugeiconsIcon icon={BubbleChatAddIcon} data-icon="inline-start" strokeWidth={1.8} />
-                Send
-              </Button>
-            </div>
-            <Textarea
-              value={composerValue}
-              onChange={(event) => setComposerValue(event.target.value)}
-              placeholder="Example: Kartım çalındı ve hesabımda şüpheli işlem görüyorum."
-              className="min-h-24 resize-none rounded-[1rem] border-border/70 bg-background"
-            />
           </div>
 
           <ScrollArea className="h-[34rem] rounded-[1.75rem] border border-border/70 bg-card/75 px-4 py-5">
@@ -1227,6 +1344,11 @@ export function LiveMonitorConsole({
                         {turn.latency_ms !== null && turn.latency_ms !== undefined ? (
                           <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
                             {turn.latency_ms.toFixed(0)} ms
+                          </span>
+                        ) : null}
+                        {turn.phase_label ? (
+                          <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                            {turn.phase_label}
                           </span>
                         ) : null}
                         <span className="text-[11px] uppercase tracking-[0.24em] opacity-60">{turn.route ?? "n/a"}</span>
@@ -1270,6 +1392,7 @@ export function LiveMonitorConsole({
             </div>
 
             <div className="mt-5 grid gap-3">
+              <RiskTextRow label="Endpointing" value={pipeline.endpointDecision} />
               <RiskRow label="STT partial" value={pipeline.sttPartialMs} suffix=" ms" />
               <RiskRow label="STT final" value={pipeline.sttFinalMs} suffix=" ms" />
               <RiskRow label="Prefix reply" value={pipeline.prefixMs} suffix=" ms" />
@@ -1321,55 +1444,6 @@ export function LiveMonitorConsole({
             </div>
           </div>
           </div>
-
-          {!isRtcMode ? (
-          <div className={`rounded-[1.75rem] border p-5 shadow-sm ${risk.triggered ? "border-destructive/40 bg-destructive/5" : "border-border/70 bg-card/75"}`}>
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-lg font-semibold text-foreground">Live risk card</p>
-                <p className="text-sm text-muted-foreground">Dynamic handoff score and component breakdown.</p>
-              </div>
-              <Badge variant="outline" className={`rounded-full px-4 py-2 text-sm ${statusTone}`}>
-                {risk.risk_score.toFixed(1)}
-              </Badge>
-            </div>
-
-            <div className="mt-5">
-              <div className="mb-2 flex items-center justify-between text-sm text-muted-foreground">
-                <span>Risk progress</span>
-                <span>Threshold 75</span>
-              </div>
-              <div className="relative h-4 rounded-full bg-muted">
-                <div className={`h-4 rounded-full transition-all ${risk.triggered ? "bg-destructive" : "bg-primary"}`} style={{ width: `${riskProgress}%` }} />
-                <div className="absolute inset-y-[-4px] w-[2px] bg-foreground/70" style={{ left: "75%" }} />
-              </div>
-              {risk.triggered ? (
-                <div className="mt-3 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm font-medium text-destructive">
-                  Handoff threshold crossed.
-                </div>
-              ) : null}
-            </div>
-
-            <div className="mt-5 grid gap-3">
-              <RiskRow label="Emotion risk" value={risk.emotion_risk} />
-              <RiskRow label="STT risk" value={risk.stt_risk} />
-              <RiskRow label="Error risk" value={risk.error_risk} />
-                <RiskRow label="Intent severity" value={risk.intent_severity} suffix="x" />
-              </div>
-          </div>
-          ) : null}
-
-          {!isRtcMode ? (
-          <div className="rounded-[1.75rem] border border-border/70 bg-card/75 p-5 shadow-sm">
-            <div className="flex items-center gap-2">
-              <HugeiconsIcon icon={Alert02Icon} strokeWidth={1.8} className="text-primary" />
-              <p className="text-lg font-semibold text-foreground">Handoff reason</p>
-            </div>
-            <p className="mt-3 text-sm leading-6 text-muted-foreground">
-              {risk.reason || selectedSession?.handoff_reason || "No handoff has been triggered yet. A human-readable reason will appear here when risk updates justify escalation."}
-            </p>
-          </div>
-          ) : null}
         </div>
       </div>
     </div>
@@ -1421,18 +1495,6 @@ function queueSpeechPlayback(
     });
 
   return playbackQueue;
-}
-
-function normalizeRisk(payload: Record<string, unknown>): RiskBreakdown {
-  return {
-    risk_score: Number(payload.risk_score ?? 0),
-    emotion_risk: Number(payload.emotion_risk ?? 0),
-    stt_risk: Number(payload.stt_risk ?? 0),
-    error_risk: Number(payload.error_risk ?? 0),
-    intent_severity: Number(payload.intent_severity ?? 1),
-    triggered: Boolean(payload.triggered ?? false),
-    reason: String(payload.reason ?? ""),
-  };
 }
 
 function makeTurn(
@@ -1511,9 +1573,6 @@ function upsertSession(current: SessionSummary[], sessionId: string, patch: Part
       {
         id: sessionId,
         state: "LIVE",
-        emotion_score: 50,
-        latest_emotion_delta: 0,
-        handoff_reason: null,
         started_at: new Date().toISOString(),
         ...patch,
       },
@@ -1539,11 +1598,6 @@ function bubbleTone(role: string) {
   return "border-border/70 bg-card text-foreground";
 }
 
-function messageAlign(role: string) {
-  if (role === "USER") return "justify-end";
-  return "justify-start";
-}
-
 function formatSessionLabel(sessionId: string) {
   return sessionId.length > 18 ? `${sessionId.slice(0, 18)}...` : sessionId;
 }
@@ -1559,6 +1613,11 @@ function formatSessionTime(value: string) {
     hour: "2-digit",
     minute: "2-digit",
   }).format(date);
+}
+
+function messageAlign(role: string) {
+  if (role === "USER") return "justify-end";
+  return "justify-start";
 }
 
 function getLiveStatusLabel(micState: "idle" | "recording" | "error", stage: string) {
@@ -1668,6 +1727,99 @@ function shouldTriggerSpeechInterrupt(text: string) {
   }
   const words = normalized.split(" ").filter(Boolean);
   return words.length >= 2 || normalized.length >= 10;
+}
+
+function shouldEarlyCommitTranscript(text: string) {
+  const normalized = normalizeForSpeech(text);
+  if (!normalized) {
+    return false;
+  }
+  if (EARLY_COMMIT_PHRASES.some((phrase) => normalized.includes(phrase))) {
+    return true;
+  }
+  const words = normalized.split(" ").filter(Boolean);
+  return words.length > 0 && words.length <= 3 && normalized.length >= 6;
+}
+
+function getSilenceCommitMs(text: string) {
+  const normalized = normalizeForSpeech(text);
+  if (!normalized) {
+    return SILENCE_ENDPOINT_MS;
+  }
+  const words = normalized.split(" ").filter(Boolean);
+  if (shouldEarlyCommitTranscript(normalized)) {
+    return 260;
+  }
+  if (words.length <= 4) {
+    return 320;
+  }
+  if (words.length >= 10) {
+    return 520;
+  }
+  return SILENCE_ENDPOINT_MS;
+}
+
+function getStabilityCommitMs(text: string) {
+  const normalized = normalizeForSpeech(text);
+  if (!normalized) {
+    return PARTIAL_STABILITY_COMMIT_MS;
+  }
+  const words = normalized.split(" ").filter(Boolean);
+  if (shouldEarlyCommitTranscript(normalized)) {
+    return EARLY_COMMIT_STABILITY_MS;
+  }
+  if (words.length <= 4) {
+    return 280;
+  }
+  if (words.length >= 10) {
+    return 460;
+  }
+  return PARTIAL_STABILITY_COMMIT_MS;
+}
+
+function getNoWordGrowthCommitMs(text: string) {
+  const normalized = normalizeForSpeech(text);
+  if (!normalized) {
+    return NO_WORD_GROWTH_COMMIT_MS;
+  }
+  if (shouldEarlyCommitTranscript(normalized)) {
+    return 520;
+  }
+  const words = normalized.split(" ").filter(Boolean);
+  if (words.length <= 4) {
+    return 900;
+  }
+  if (words.length >= 10) {
+    return 1500;
+  }
+  return 1200;
+}
+
+function getSilenceCommitLabel(text: string) {
+  return shouldEarlyCommitTranscript(text) ? "Silence + intent commit" : "Silence commit";
+}
+
+function getStabilityCommitLabel(text: string) {
+  return shouldEarlyCommitTranscript(text) ? "Intent + stable partial" : "Stable partial commit";
+}
+
+function getNoWordGrowthCommitLabel(text: string) {
+  return shouldEarlyCommitTranscript(text) ? "Intent + no new words" : "No new words commit";
+}
+
+function didWordGrowthOccur(previous: string, current: string) {
+  if (!current) {
+    return false;
+  }
+  if (!previous) {
+    return true;
+  }
+  const previousWords = previous.split(" ").filter(Boolean);
+  const currentWords = current.split(" ").filter(Boolean);
+  if (currentWords.length > previousWords.length) {
+    return true;
+  }
+  return current !== previous;
 }
 
 function normalizeForSpeech(text: string) {

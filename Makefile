@@ -1,7 +1,7 @@
 API_DIR=apps/api
 WEB_DIR=apps/web
 
-.PHONY: db-up db-down db-logs api web test producer dev
+.PHONY: db-up db-down db-logs api web test dev
 
 db-up:
 	docker compose up -d postgres
@@ -20,9 +20,6 @@ web:
 
 test:
 	cd $(API_DIR) && uv run pytest
-
-producer:
-	cd $(API_DIR) && uv run python ../../test_ws_producer.py
 
 dev:
 	docker compose up -d postgres

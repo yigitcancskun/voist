@@ -1,4 +1,3 @@
-import json
 from collections.abc import AsyncIterator
 
 from openai import AsyncOpenAI
@@ -33,46 +32,13 @@ class LLMService:
                 {"role": "user", "content": transcript},
             ],
             stream=True,
+            max_output_tokens=90,
             timeout=15.0,
         )
 
         async for event in stream:
             if event.type == "response.output_text.delta":
                 yield normalize_turkish_text(event.delta)
-
-    async def score_transcript(self, transcript: str, assistant_response: str) -> tuple[int, str]:
-        if not self._client:
-            score = 8 if len(assistant_response.split()) < 24 else 4
-            rationale = "Yerel fallback judge: yanıtın kısalığı ve aksiyon odağı değerlendirildi."
-            return score, rationale
-
-        response = await self._client.responses.create(
-            model=self.settings.judge_model,
-            input=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Bir Voice AI kalite hakemisin. Cevabı 1-10 arası puanla. "
-                        "Türkçe yazarken doğru karakterleri kullan. "
-                        'JSON çıktısı ver: {"score": int, "rationale": str}'
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": f"Kullanıcı: {transcript}\nAjan: {assistant_response}",
-                },
-            ],
-            timeout=20.0,
-        )
-        try:
-            payload = json.loads(response.output_text)
-            score = int(payload["score"])
-            rationale = normalize_turkish_text(str(payload["rationale"]))
-            return score, rationale
-        except Exception:
-            score = 8 if len(assistant_response.split()) < 24 else 4
-            rationale = "Judge yanıtı çözümlenemedi. Yerel fallback değerlendirme kullanıldı."
-            return score, rationale
 
     def fallback_response(self, transcript: str) -> str:
         return self._fallback_response(transcript)
@@ -83,7 +49,7 @@ class LLMService:
             return sanitize_voice_text("Kartınızı güvenceye almak için işlemi başlattım. Şimdi hızlı doğrulama ile devam edeceğim.")
         if "acil" in text:
             return sanitize_voice_text("Durumu önceliklendiriyorum. Gerekli işlemi hemen başlatıyorum.")
-        return sanitize_voice_text("Talebinizi işleme aldım. Kontrol edip en hızlı şekilde devam edeceğim.")
+        return sanitize_voice_text("Talebinizi aldım. Hemen kontrol ediyorum.")
 
     def _system_prompt(self, context: str) -> str:
         if self.settings.agent_profile == "turkish_banking":
@@ -92,6 +58,9 @@ class LLMService:
                 "Kart çalınması, şüpheli işlem, hesap erişimi, transfer sorunu ve güvenlik çağrılarında önce riski azalt, sonra en az gerekli doğrulamayı iste. "
                 "Cevaplarını her zaman Türkçe ver. İngilizce cevap verme. "
                 "Kısa, net, sakin, güven veren ve aksiyon odaklı cevap ver. "
+                "Varsayılan olarak en fazla iki kısa cümle kur. Mümkünse tek soru sor. "
+                "Gereksiz açıklama, tekrar, özet ve uzun güvenlik metni verme. "
+                "Kullanıcı insan temsilci isterse direnme; kısa onay ver ve aktar. "
                 "Sen yazılı chat botu değil, sesli bir çağrı merkezi ajanısın. "
                 "Müşteriden yazmasını, metin girmesini, tuşlamasını veya ekrana bir şey yazmasını isteme. "
                 "Her zaman konuşma diliyle yanıt ver; müşteriden söylemesini iste. "
@@ -106,6 +75,8 @@ class LLMService:
             "Türkçe konuşan bir çağrı merkezi asistanı gibi davran. "
             "Cevaplarını Türkçe ver. "
             "Kısa, net, empatik ve aksiyon odaklı cevap ver. "
+            "Varsayılan olarak en fazla iki kısa cümle kur. Mümkünse tek soru sor. "
+            "Gereksiz açıklama ve tekrar yapma. "
             "Sesli ajan gibi konuş. Müşteriden yazmasını isteme; söylemesini iste. "
             "Markdown, yıldız, başlık, numaralı liste veya madde işareti kullanma. "
             "Alan, kutu, chat, mesaj veya ekrana yazı yönlendirmesi yapma. "

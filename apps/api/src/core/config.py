@@ -23,7 +23,6 @@ class Settings(BaseSettings):
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-5.4-mini"
-    judge_model: str = "gpt-5.4"
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = 1536
     agent_profile: str = "turkish_banking"
@@ -50,12 +49,6 @@ class Settings(BaseSettings):
     qdrant_rag_collection: str = "rag_documents"
     qdrant_conversation_collection: str = "conversation_turns"
 
-    emotion_model_id: str = "SeaBenSea/hubert-large-turkish-speech-emotion-recognition"
-    emotion_weight: int = 20
-    prefix_response_sla_ms: int = 150
-    default_stt_confidence_weight: float = 0.3
-    default_emotion_delta_threshold: int = 15
-    default_max_sequential_errors: int = 2
     barge_in_enabled: bool = True
     barge_in_ring_buffer_ms: int = 500
     barge_in_pre_roll_ms: int = 160
@@ -67,7 +60,6 @@ class Settings(BaseSettings):
     barge_in_speech_threshold: float = 0.72
 
     rag_context_limit: int = 4
-    bootstrap_iterations: int = 200
 
     @property
     def resolved_database_url(self) -> str:

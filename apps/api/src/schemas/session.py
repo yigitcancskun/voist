@@ -9,9 +9,6 @@ from src.models.enums import SessionState, TurnRole
 class SessionSummary(BaseModel):
     id: str
     state: SessionState
-    emotion_score: int
-    latest_emotion_delta: int
-    handoff_reason: str | None = None
     started_at: datetime
 
     model_config = {"from_attributes": True}

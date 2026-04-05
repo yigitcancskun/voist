@@ -3,11 +3,9 @@ from datetime import datetime, UTC
 
 import pytest
 
-from src.core.config import Settings
 from src.models.call import CallSession
 from src.schemas.session import OutboundEvent
 from src.services.handoff import HandoffService
-from src.services.runtime_settings import HandoffSettingsSnapshot, RuntimeSettingsCache
 from src.services.session_orchestrator import SessionOrchestrator
 from src.services.tts import TTSSimulator
 
@@ -48,21 +46,15 @@ class FakeVectorStore:
 
 @pytest.mark.asyncio
 async def test_orchestrator_emits_prefix_and_main_tokens():
-    cache = RuntimeSettingsCache(Settings())
-    cache.set_handoff(HandoffSettingsSnapshot(
-        stt_confidence_weight=0.3,
-        emotion_delta_threshold=999,
-        max_sequential_errors=99,
-    ))
     orchestrator = SessionOrchestrator(
         llm_service=FakeLLMService(),
         retrieval_service=FakeRetrievalService(),
         tts_service=TTSSimulator(),
-        handoff_service=HandoffService(cache),
+        handoff_service=HandoffService(),
         audio_storage=FakeAudioStorage(),
         vector_store=FakeVectorStore(),
     )
-    session = CallSession(id="test-session", latest_emotion_delta=0, consecutive_system_errors=0, low_confidence_stt_count=0)
+    session = CallSession(id="test-session", consecutive_system_errors=0, low_confidence_stt_count=0)
     events: list[OutboundEvent] = []
 
     async def publish(event: OutboundEvent) -> None:
@@ -100,21 +92,15 @@ async def test_orchestrator_emits_prefix_and_main_tokens():
 
 @pytest.mark.asyncio
 async def test_orchestrator_returns_main_response_when_llm_stream_fails():
-    cache = RuntimeSettingsCache(Settings())
-    cache.set_handoff(HandoffSettingsSnapshot(
-        stt_confidence_weight=0.3,
-        emotion_delta_threshold=999,
-        max_sequential_errors=99,
-    ))
     orchestrator = SessionOrchestrator(
         llm_service=FailingLLMService(),
         retrieval_service=FakeRetrievalService(),
         tts_service=TTSSimulator(),
-        handoff_service=HandoffService(cache),
+        handoff_service=HandoffService(),
         audio_storage=FakeAudioStorage(),
         vector_store=FakeVectorStore(),
     )
-    session = CallSession(id="test-session", latest_emotion_delta=0, consecutive_system_errors=0, low_confidence_stt_count=0)
+    session = CallSession(id="test-session", consecutive_system_errors=0, low_confidence_stt_count=0)
     events: list[OutboundEvent] = []
 
     async def publish(event: OutboundEvent) -> None:

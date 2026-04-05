@@ -1,5 +1,6 @@
 from collections.abc import AsyncGenerator
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -24,6 +25,35 @@ def create_session_factory(engine: AsyncEngine) -> async_sessionmaker[AsyncSessi
 async def init_db(engine: AsyncEngine) -> None:
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await cleanup_legacy_schema(connection)
+
+
+async def cleanup_legacy_schema(connection) -> None:
+    dialect = connection.dialect.name
+    legacy_tables = (
+        "dpocandidate",
+        "emotionsample",
+        "judgeevaluation",
+        "operatorreview",
+        "systemsettings",
+    )
+    legacy_columns = (
+        ("callsession", "emotion_score"),
+        ("callsession", "latest_emotion_delta"),
+    )
+
+    if dialect == "postgresql":
+        for table_name in legacy_tables:
+            await connection.execute(text(f'DROP TABLE IF EXISTS "{table_name}" CASCADE'))
+        for table_name, column_name in legacy_columns:
+            await connection.execute(
+                text(f'ALTER TABLE "{table_name}" DROP COLUMN IF EXISTS "{column_name}"')
+            )
+        return
+
+    if dialect == "sqlite":
+        for table_name in legacy_tables:
+            await connection.execute(text(f'DROP TABLE IF EXISTS "{table_name}"'))
 
 
 async def get_db_session(

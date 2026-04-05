@@ -6,8 +6,8 @@ import { TopNavigation } from "@/components/dashboard/top-navigation";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 export const metadata: Metadata = {
-  title: "voist Dashboard",
-  description: "Voice AI quality control and DPO approval surface",
+  title: "voist RTC",
+  description: "Real-time voice conversation workspace",
 };
 
 export default function RootLayout({

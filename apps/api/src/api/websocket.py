@@ -9,12 +9,10 @@ from datetime import datetime
 from weakref import WeakSet
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from sqlalchemy import select
-from sqlalchemy.orm import selectinload
 
 from src.core.container import ServiceContainer
-from src.models.call import CallSession, EmotionSample
-from src.models.enums import EventType, SessionState
+from src.models.call import CallSession
+from src.models.enums import SessionState
 from src.schemas.session import (
     AudioChunkEvent,
     OutboundEvent,
@@ -26,7 +24,6 @@ from src.schemas.session import (
     TranscriptFinalEvent,
     TranscriptPartialEvent,
 )
-from src.services.session_orchestrator import build_risk_payload
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -35,15 +32,10 @@ audio_buffers: dict[str, bytearray] = {}
 partial_transcript_text: dict[str, str] = {}
 partial_transcript_bytes: dict[str, int] = {}
 partial_transcript_at: dict[str, float] = {}
-emotion_analysis_bytes: dict[str, int] = {}
-emotion_analysis_at: dict[str, float] = {}
 
 PARTIAL_STT_MIN_INTERVAL_S = 1.0
 PARTIAL_STT_MIN_BUFFER_BYTES = 16000 * 2
 PARTIAL_STT_MIN_NEW_BYTES = 16000 * 2
-EMOTION_ANALYSIS_MIN_INTERVAL_S = 0.8
-EMOTION_ANALYSIS_MIN_BUFFER_BYTES = 16000 * 2
-EMOTION_ANALYSIS_MIN_NEW_BYTES = 16000
 
 
 @router.websocket("/ws/live-session")
@@ -104,8 +96,6 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     partial_transcript_text[session.id] = ""
                     partial_transcript_bytes[session.id] = 0
                     partial_transcript_at[session.id] = 0.0
-                    emotion_analysis_bytes[session.id] = 0
-                    emotion_analysis_at[session.id] = 0.0
                     container.barge_in.reset_session(session.id)
                     logger.info("session.start call_id=%s", session.id)
                     await publish(
@@ -189,46 +179,6 @@ async def live_session_socket(websocket: WebSocket) -> None:
                                         },
                                     )
                                 )
-                    try:
-                        analysis = _maybe_analyze_emotion(
-                            container=container,
-                            session_id=session.id,
-                            session_score=session.emotion_score,
-                        )
-                        if analysis:
-                            session.emotion_score = analysis.updated_session_score
-                            session.latest_emotion_delta = analysis.emotion_delta
-                            db.add(
-                                EmotionSample(
-                                    session_id=session.id,
-                                    angry_probability=analysis.angry_probability,
-                                    calm_probability=analysis.calm_probability,
-                                    emotion_delta=analysis.emotion_delta,
-                                    session_score=analysis.updated_session_score,
-                                )
-                            )
-                            await publish(
-                                OutboundEvent(
-                                    type="emotion.update",
-                                    session_id=session.id,
-                                    payload={
-                                        "angry_probability": analysis.angry_probability,
-                                        "calm_probability": analysis.calm_probability,
-                                        "emotion_delta": analysis.emotion_delta,
-                                        "emotion_score": analysis.updated_session_score,
-                                    },
-                                )
-                            )
-                    except Exception:
-                        logger.exception("emotion.analyze_failed call_id=%s", session.id)
-                    decision = container.handoff_service.evaluate(session, stt_confidence=None)
-                    await publish(
-                        OutboundEvent(
-                            type="risk.update",
-                            session_id=session.id,
-                            payload=build_risk_payload(decision),
-                        )
-                    )
                     partial_text = ""
                     if not container.orchestrator.is_agent_speaking(session.id):
                         partial_text = await _maybe_emit_partial_transcript(
@@ -237,18 +187,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                             publish=publish,
                         )
                     if partial_text:
-                        decision = container.handoff_service.evaluate(
-                            session,
-                            stt_confidence=None,
-                            transcript=partial_text,
-                        )
-                        await publish(
-                            OutboundEvent(
-                                type="risk.update",
-                                session_id=session.id,
-                                payload=build_risk_payload(decision),
-                            )
-                        )
+                        decision = container.handoff_service.evaluate(partial_text)
+                    else:
+                        decision = container.handoff_service.evaluate(None)
                     if decision.triggered:
                         container.orchestrator.cancel_main_route(session.id)
                         await container.orchestrator._trigger_handoff(
@@ -256,7 +197,6 @@ async def live_session_socket(websocket: WebSocket) -> None:
                             session,
                             decision.reason or "Risk threshold crossed",
                             publish,
-                            decision,
                         )
                         await publish(
                             OutboundEvent(
@@ -364,8 +304,6 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     partial_transcript_text[session.id] = ""
                     partial_transcript_bytes[session.id] = 0
                     partial_transcript_at[session.id] = 0.0
-                    emotion_analysis_bytes[session.id] = 0
-                    emotion_analysis_at[session.id] = 0.0
                     container.barge_in.reset_session(session.id)
                     await db.commit()
 
@@ -379,21 +317,11 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     session.state = SessionState.COMPLETED if session.state == SessionState.LIVE else session.state
                     session.ended_at = datetime.utcnow()
                     await db.commit()
-                    await publish(
-                        OutboundEvent(
-                            type="judge.queued",
-                            session_id=session.id,
-                            payload={"state": session.state},
-                        )
-                    )
                     audio_buffers.pop(session.id, None)
                     partial_transcript_text.pop(session.id, None)
                     partial_transcript_bytes.pop(session.id, None)
                     partial_transcript_at.pop(session.id, None)
-                    emotion_analysis_bytes.pop(session.id, None)
-                    emotion_analysis_at.pop(session.id, None)
                     container.barge_in.reset_session(session.id)
-                    asyncio.create_task(_run_post_call_pipeline(container, session.id))
 
         except WebSocketDisconnect:
             active_sockets.discard(websocket)
@@ -402,8 +330,6 @@ async def live_session_socket(websocket: WebSocket) -> None:
                 partial_transcript_text.pop(active_session_id, None)
                 partial_transcript_bytes.pop(active_session_id, None)
                 partial_transcript_at.pop(active_session_id, None)
-                emotion_analysis_bytes.pop(active_session_id, None)
-                emotion_analysis_at.pop(active_session_id, None)
                 container.barge_in.reset_session(active_session_id)
             return
         except RuntimeError as exc:
@@ -414,8 +340,6 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     partial_transcript_text.pop(active_session_id, None)
                     partial_transcript_bytes.pop(active_session_id, None)
                     partial_transcript_at.pop(active_session_id, None)
-                    emotion_analysis_bytes.pop(active_session_id, None)
-                    emotion_analysis_at.pop(active_session_id, None)
                     container.barge_in.reset_session(active_session_id)
                 return
             raise
@@ -427,31 +351,8 @@ async def live_session_socket(websocket: WebSocket) -> None:
                 partial_transcript_text.pop(active_session_id, None)
                 partial_transcript_bytes.pop(active_session_id, None)
                 partial_transcript_at.pop(active_session_id, None)
-                emotion_analysis_bytes.pop(active_session_id, None)
-                emotion_analysis_at.pop(active_session_id, None)
                 container.barge_in.reset_session(active_session_id)
             raise
-
-
-async def _run_post_call_pipeline(container: ServiceContainer, session_id: str) -> None:
-    async with container.session_factory() as db:
-        session = await db.scalar(
-            select(CallSession)
-            .options(
-                selectinload(CallSession.turns),
-                selectinload(CallSession.judge_evaluation),
-                selectinload(CallSession.dpo_candidate),
-            )
-            .where(CallSession.id == session_id)
-        )
-        if not session:
-            return
-        logger.info("post_call_pipeline.start call_id=%s", session.id)
-        evaluation = await container.judge_service.evaluate_session(db, session)
-        if evaluation:
-            await container.dpo_builder.create_candidate(db, session, evaluation.score)
-        logger.info("post_call_pipeline.done call_id=%s judge_written=%s dpo_written=%s", session.id, evaluation is not None, session.dpo_candidate is not None)
-        await db.commit()
 
 
 async def _maybe_emit_partial_transcript(
@@ -493,36 +394,6 @@ async def _maybe_emit_partial_transcript(
         )
     )
     return text
-
-
-def _maybe_analyze_emotion(
-    *,
-    container: ServiceContainer,
-    session_id: str,
-    session_score: int,
-):
-    buffer = audio_buffers.get(session_id)
-    if not buffer:
-        return None
-
-    now = time.monotonic()
-    current_size = len(buffer)
-    previous_size = emotion_analysis_bytes.get(session_id, 0)
-    if current_size < EMOTION_ANALYSIS_MIN_BUFFER_BYTES:
-        return None
-    if (now - emotion_analysis_at.get(session_id, 0.0)) < EMOTION_ANALYSIS_MIN_INTERVAL_S:
-        return None
-    if (current_size - previous_size) < EMOTION_ANALYSIS_MIN_NEW_BYTES:
-        return None
-
-    emotion_analysis_at[session_id] = now
-    emotion_analysis_bytes[session_id] = current_size
-    return container.emotion_analyzer.analyze_audio_bytes(
-        audio_bytes=bytes(buffer),
-        session_score=session_score,
-        sample_rate=16000,
-    )
-
 
 def _pcm16_to_wav_bytes(audio_bytes: bytes, sample_rate: int = 16000) -> bytes:
     wav_buffer = io.BytesIO()

@@ -1,11 +1,12 @@
 # voist
 
-Gercek zamanli Voice AI kalite kontrolu, telemetri ve DPO veri seti uretim boru hatti.
+Gercek zamanli RTC voice agent prototipi. Proje su anda tek bir odaga sahip:
+mikrofon -> STT -> LLM -> TTS -> barge-in interrupt dongusu.
 
 ## Monorepo
 
-- `apps/api`: FastAPI, WebSocket, SQLAlchemy, Pydantic, transformers
-- `apps/web`: Next.js, TailwindCSS operator dashboard
+- `apps/api`: FastAPI, WebSocket, SQLAlchemy, Pydantic, RTC orchestration
+- `apps/web`: Next.js, TailwindCSS, `/rtc` test yuzeyi
 
 ## Gelistirme
 
@@ -30,12 +31,6 @@ export $(grep -v '^#' ../../.env | xargs)
 uv run uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-### Headless WebSocket producer
-
-```bash
-python3 test_ws_producer.py
-```
-
 ### Frontend
 
 ```bash
@@ -46,6 +41,6 @@ pnpm --filter web dev
 ## Temel akis
 
 - `PostgreSQL` zorunludur. `DATABASE_URL` kullanilir.
-- `/ws/live-session` canli event akisidir.
-- `/api/metrics/stats` toplu kalite metriklerini dondurur.
-- `/api/dataset/export` onayli DPO kayitlarini JSONL olarak stream eder.
+- `/ws/live-session` canli RTC event akisidir.
+- `/api/sessions` son oturumlar ve transcript gecmisi icin kullanilir.
+- `/rtc` aktif test ve gelistirme yuzeyidir.
