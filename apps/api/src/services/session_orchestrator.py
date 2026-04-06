@@ -126,11 +126,10 @@ class SessionOrchestrator:
 
         playback_token = self.begin_response_cycle(session.id)
         logger.info("relay.start call_id=%s", session.id)
-        prefix_task = asyncio.create_task(self._run_prefix_route(db, session, transcript, publish, playback_token))
         main_task = asyncio.create_task(self._run_main_route(db, session, transcript, publish, playback_token))
 
         try:
-            await asyncio.gather(prefix_task, main_task)
+            await main_task
         except asyncio.CancelledError:
             if session.state != SessionState.HANDOFF_TRIGGERED:
                 raise
@@ -159,76 +158,6 @@ class SessionOrchestrator:
             self._active_main_tasks.pop(session.id, None)
             await db.flush()
         return user_turn
-
-    async def _run_prefix_route(
-        self,
-        db: AsyncSession,
-        session: CallSession,
-        transcript: str,
-        publish: EventPublisher,
-        playback_token: str,
-    ) -> None:
-        started = time.perf_counter()
-        phrase = self._select_prefix_phrase(transcript)
-        phrase = sanitize_voice_text(phrase)
-        utterance = await self.tts_service.synthesize(phrase, route="prefix")
-        if not self.is_token_active(session.id, playback_token):
-            return
-        delivered_via_webrtc = False
-        if self.rtc_service is not None:
-            delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
-                session.id,
-                playback_token,
-                utterance,
-                publish,
-            )
-        latency_ms = (time.perf_counter() - started) * 1000
-        session.avg_prefix_latency_ms = latency_ms
-        logger.info("relay.prefix_done call_id=%s latency_ms=%.2f", session.id, latency_ms)
-        prefix_turn = CallTurn(session_id=session.id, role=TurnRole.PREFIX, content=utterance.text, route="prefix")
-        db.add(prefix_turn)
-        await db.flush()
-        await publish(
-            OutboundEvent(
-                type="prefix.response",
-                session_id=session.id,
-                payload={
-                    "text": utterance.text,
-                    "latency_ms": latency_ms,
-                    "role": TurnRole.PREFIX.value,
-                    "route": "prefix",
-                    "playback_token": playback_token,
-                    **_serialize_tts_payload(utterance, delivered_via_webrtc),
-                },
-            )
-        )
-        try:
-            await self.audio_storage.persist_wav(
-                db,
-                session.id,
-                "prefix_tts",
-                utterance.audio_bytes,
-                turn_id=prefix_turn.id,
-                mime_type=utterance.content_type or "audio/wav",
-            )
-        except Exception:
-            logger.exception("audio_storage.prefix_failed call_id=%s", session.id)
-        asyncio.create_task(self._index_turn_safe(
-            session_id=session.id,
-            turn_id=prefix_turn.id,
-            role=TurnRole.PREFIX.value,
-            route="prefix",
-            text=utterance.text,
-            created_at=prefix_turn.created_at.isoformat() if prefix_turn.created_at else "",
-        ))
-        db.add(
-            SystemEvent(
-                session_id=session.id,
-                event_type=EventType.LATENCY,
-                payload={"route": "prefix"},
-                latency_ms=latency_ms,
-            )
-        )
 
     async def _run_main_route(
         self,
@@ -429,16 +358,6 @@ class SessionOrchestrator:
         self._playing_response_tokens.pop(session_id, None)
         self.cancel_main_route(session_id)
         return token
-
-    def _select_prefix_phrase(self, transcript: str) -> str:
-        text = transcript.lower()
-        if "acil" in text:
-            return "Hemen kontrol ediyorum."
-        if "yardim" in text or "yardım" in text:
-            return "Tabii, durumu inceliyorum."
-        if "card" in text or "kart" in text:
-            return "Kart işlemini kontrol ediyorum."
-        return "Talebinizi kontrol ediyorum."
 
     def _build_handoff_text(self, reason: str) -> str:
         lowered = reason.lower()

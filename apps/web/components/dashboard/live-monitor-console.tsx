@@ -16,45 +16,9 @@ import type { LiveWorkspaceTurn, SessionDetail, SessionSummary, SocketEvent } fr
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
 const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE_URL ?? "ws://localhost:8000";
-const SILENCE_ENDPOINT_MS = 420;
-const TRANSCRIPT_SETTLE_MS = 140;
-const PARTIAL_STABILITY_COMMIT_MS = 380;
-const MAX_WAIT_AFTER_LAST_SPEECH_MS = 900;
-const EARLY_COMMIT_SETTLE_MS = 120;
-const EARLY_COMMIT_STABILITY_MS = 220;
-const NO_WORD_GROWTH_COMMIT_MS = 1500;
+const MAX_UTTERANCE_MS = 12000;
 const INTERRUPT_IDLE_PROMPT_MS = 2800;
 const INTERRUPT_IDLE_PROMPT_TEXT = "Evet, sizi dinliyorum.";
-const MIN_AUTO_COMMIT_MS = 1200;
-const BROWSER_STT_ENABLED = false;
-const INTERRUPT_PHRASES = [
-  "dur",
-  "hayir",
-  "hayır",
-  "bir dakika",
-  "temsilciye bagla",
-  "temsilciye bağla",
-  "temsilciye baglan",
-  "temsilciye bağlan",
-  "ustune bagla",
-  "üstüne bağla",
-  "canliya bagla",
-  "canlıya bağla",
-  "temsilci istiyorum",
-  "musteri temsilcisine bagla",
-  "müşteri temsilcisine bağla",
-  "musteri temsilcisine baglan",
-  "müşteri temsilcisine bağlan",
-  "beni temsilciye aktar",
-  "beni canliya aktar",
-  "operatore bagla",
-  "operatöre bağla",
-  "yanlis",
-  "yanlış",
-];
-const EARLY_COMMIT_PHRASES = [
-  ...INTERRUPT_PHRASES,
-];
 const HANDOFF_FASTLANE_TERMS = [
   "temsilci",
   "musteri temsilci",
@@ -78,7 +42,6 @@ type PipelineState = {
   turnStartedAt: number | null;
   sttPartialMs: number | null;
   sttFinalMs: number | null;
-  prefixMs: number | null;
   firstTokenMs: number | null;
   totalMs: number | null;
   backendFirstTokenMs: number | null;
@@ -106,50 +69,12 @@ type AudioProcessingState = {
   channelCount: number | null;
 };
 
-type BrowserSpeechRecognitionResult = {
-  isFinal: boolean;
-  0: {
-    transcript: string;
-  };
-};
-
-type BrowserSpeechRecognitionEvent = {
-  resultIndex: number;
-  results: ArrayLike<BrowserSpeechRecognitionResult>;
-};
-
-type BrowserSpeechRecognitionErrorEvent = {
-  error: string;
-};
-
-type BrowserSpeechRecognition = {
-  lang: string;
-  interimResults: boolean;
-  continuous: boolean;
-  maxAlternatives: number;
-  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
-  onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-};
-
-type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
-
-declare global {
-  interface Window {
-    SpeechRecognition?: BrowserSpeechRecognitionConstructor;
-    webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
-  }
-}
-
 const DEFAULT_PIPELINE: PipelineState = {
   stage: "Idle",
   endpointDecision: "Waiting",
   turnStartedAt: null,
   sttPartialMs: null,
   sttFinalMs: null,
-  prefixMs: null,
   firstTokenMs: null,
   totalMs: null,
   backendFirstTokenMs: null,
@@ -219,17 +144,10 @@ export function LiveMonitorConsole({
   const lastWordGrowthAtRef = useRef<number>(0);
   const lastWordSnapshotRef = useRef("");
   const mountedRef = useRef(true);
-  const speechRecognitionRef = useRef<BrowserSpeechRecognition | null>(null);
-  const speechRecognitionActiveRef = useRef(false);
   const audioContextRef = useRef<AudioContext | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const monitorGainRef = useRef<GainNode | null>(null);
-  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
-  const speechActiveRef = useRef(false);
-  const lastSpeechAtRef = useRef(0);
   const utterancePendingRef = useRef(false);
   const firstTokenSeenRef = useRef(false);
   const interactionModeRef = useRef<"listening" | "processing" | "speaking" | "interrupt_candidate">("listening");
@@ -237,14 +155,9 @@ export function LiveMonitorConsole({
   const invalidatedPlaybackTokensRef = useRef<Set<string>>(new Set());
   const activeBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const activeHtmlAudioRef = useRef<HTMLAudioElement | null>(null);
-  const activeReferenceTimersRef = useRef<Map<string, number[]>>(new Map());
   const playbackFallbackTimersRef = useRef<Map<string, number>>(new Map());
   const localInterruptTriggeredRef = useRef(false);
   const interruptIdleTimerRef = useRef<number | null>(null);
-  const stabilityCommitTimerRef = useRef<number | null>(null);
-  const silenceCommitTimerRef = useRef<number | null>(null);
-  const hardCommitTimerRef = useRef<number | null>(null);
-  const endpointTimerSignatureRef = useRef("");
   const finalizeSyncTimerRef = useRef<number | null>(null);
 
   const isOnline = connectionState === "Ready";
@@ -295,6 +208,18 @@ export function LiveMonitorConsole({
   function updatePartialTranscript(value: string) {
     partialTranscriptRef.current = value;
     setPartialTranscript(value);
+  }
+
+  function resetTurnTracking(clearPartial = true) {
+    turnStartedAtRef.current = null;
+    lastTranscriptAtRef.current = 0;
+    lastStableTranscriptAtRef.current = 0;
+    lastPartialSignatureRef.current = "";
+    lastWordGrowthAtRef.current = 0;
+    lastWordSnapshotRef.current = "";
+    if (clearPartial) {
+      updatePartialTranscript("");
+    }
   }
 
   function getChatViewport() {
@@ -387,58 +312,7 @@ export function LiveMonitorConsole({
     playbackFallbackTimersRef.current.set(playbackToken, timer);
   }
 
-  function stopPlaybackReferenceStream(playbackToken?: string | null) {
-    if (!playbackToken) {
-      for (const timers of activeReferenceTimersRef.current.values()) {
-        timers.forEach((timer) => window.clearTimeout(timer));
-      }
-      activeReferenceTimersRef.current.clear();
-      return;
-    }
-    const timers = activeReferenceTimersRef.current.get(playbackToken) ?? [];
-    timers.forEach((timer) => window.clearTimeout(timer));
-    activeReferenceTimersRef.current.delete(playbackToken);
-  }
-
-  async function startPlaybackReferenceStream(playbackToken: string, audioB64: string) {
-    const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN || !playbackToken || !audioB64) {
-      return;
-    }
-
-    stopPlaybackReferenceStream(playbackToken);
-    const pcm16 = await decodePlaybackReferencePcm(audioB64, audioContextRef.current);
-    if (!pcm16.length) {
-      return;
-    }
-
-    const chunkSamples = 1024;
-    const timers: number[] = [];
-    for (let offset = 0; offset < pcm16.length; offset += chunkSamples) {
-      const chunk = pcm16.slice(offset, offset + chunkSamples);
-      const timer = window.setTimeout(() => {
-        const liveSocket = socketRef.current;
-        if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        liveSocket.send(
-          JSON.stringify({
-            event: "playback.reference",
-            payload: {
-              playback_token: playbackToken,
-              timestamp_ms: Date.now(),
-              data: arrayBufferToBase64(chunk.buffer),
-            },
-          })
-        );
-      }, Math.round((offset / 16000) * 1000));
-      timers.push(timer);
-    }
-    activeReferenceTimersRef.current.set(playbackToken, timers);
-  }
-
   function stopActivePlayback() {
-    stopPlaybackReferenceStream();
     try {
       activeBufferSourceRef.current?.stop(0);
     } catch {}
@@ -495,22 +369,6 @@ export function LiveMonitorConsole({
     }
   }
 
-  function clearEndpointTimers() {
-    if (stabilityCommitTimerRef.current !== null) {
-      window.clearTimeout(stabilityCommitTimerRef.current);
-      stabilityCommitTimerRef.current = null;
-    }
-    if (silenceCommitTimerRef.current !== null) {
-      window.clearTimeout(silenceCommitTimerRef.current);
-      silenceCommitTimerRef.current = null;
-    }
-    if (hardCommitTimerRef.current !== null) {
-      window.clearTimeout(hardCommitTimerRef.current);
-      hardCommitTimerRef.current = null;
-    }
-    endpointTimerSignatureRef.current = "";
-  }
-
   function clearFinalizeSyncTimer() {
     if (finalizeSyncTimerRef.current !== null) {
       window.clearTimeout(finalizeSyncTimerRef.current);
@@ -529,7 +387,7 @@ export function LiveMonitorConsole({
         return;
       }
       setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })));
-      updatePartialTranscript("");
+      resetTurnTracking();
       utterancePendingRef.current = false;
       if (interactionModeRef.current === "processing") {
         interactionModeRef.current = "listening";
@@ -541,83 +399,6 @@ export function LiveMonitorConsole({
     } catch {
       return;
     }
-  }
-
-  function scheduleEndpointTimers(text: string) {
-    const normalizedText = text.trim();
-    if (!normalizedText || utterancePendingRef.current) {
-      clearEndpointTimers();
-      return;
-    }
-
-    const activeSignature = normalizeForSpeech(normalizedText);
-    if (
-      endpointTimerSignatureRef.current === activeSignature &&
-      (stabilityCommitTimerRef.current !== null ||
-        silenceCommitTimerRef.current !== null ||
-        hardCommitTimerRef.current !== null)
-    ) {
-      return;
-    }
-
-    clearEndpointTimers();
-    endpointTimerSignatureRef.current = activeSignature;
-    const stabilityDelay = getStabilityCommitMs(normalizedText);
-    const silenceDelay = getSilenceCommitMs(normalizedText);
-    const noWordGrowthDelay = getNoWordGrowthCommitMs(normalizedText);
-
-    stabilityCommitTimerRef.current = window.setTimeout(() => {
-      stabilityCommitTimerRef.current = null;
-      if (
-        utterancePendingRef.current ||
-        interactionModeRef.current === "speaking" ||
-        interactionModeRef.current === "interrupt_candidate" ||
-        normalizeForSpeech(partialTranscriptRef.current) !== activeSignature ||
-        normalizeForSpeech(lastPartialSignatureRef.current) !== activeSignature
-      ) {
-        return;
-      }
-      commitCurrentUtterance(
-        "LLM review",
-        partialTranscriptRef.current.trim(),
-        getStabilityCommitLabel(partialTranscriptRef.current)
-      );
-    }, stabilityDelay);
-
-    silenceCommitTimerRef.current = window.setTimeout(() => {
-      silenceCommitTimerRef.current = null;
-      if (
-        utterancePendingRef.current ||
-        interactionModeRef.current === "speaking" ||
-        interactionModeRef.current === "interrupt_candidate" ||
-        normalizeForSpeech(partialTranscriptRef.current) !== activeSignature
-      ) {
-        return;
-      }
-      commitCurrentUtterance(
-        "LLM review",
-        partialTranscriptRef.current.trim(),
-        getSilenceCommitLabel(partialTranscriptRef.current)
-      );
-    }, silenceDelay + TRANSCRIPT_SETTLE_MS);
-
-    hardCommitTimerRef.current = window.setTimeout(() => {
-      hardCommitTimerRef.current = null;
-      if (
-        utterancePendingRef.current ||
-        interactionModeRef.current === "speaking" ||
-        interactionModeRef.current === "interrupt_candidate"
-      ) {
-        return;
-      }
-      const currentText = partialTranscriptRef.current.trim();
-      if (!currentText) {
-        return;
-      }
-      if ((performance.now() - lastWordGrowthAtRef.current) >= noWordGrowthDelay) {
-        commitCurrentUtterance("LLM review", currentText, getNoWordGrowthCommitLabel(currentText));
-      }
-    }, noWordGrowthDelay);
   }
 
   function scheduleInterruptIdlePrompt() {
@@ -638,38 +419,6 @@ export function LiveMonitorConsole({
       }));
       void speakText(INTERRUPT_IDLE_PROMPT_TEXT);
     }, INTERRUPT_IDLE_PROMPT_MS);
-  }
-
-  function requestPlaybackInterrupt(transcriptPreview: string) {
-    const playbackToken = activePlaybackTokenRef.current;
-    if (!playbackToken) {
-      return;
-    }
-    clearInterruptIdlePrompt();
-    localInterruptTriggeredRef.current = true;
-    invalidatedPlaybackTokensRef.current.add(playbackToken);
-    stopActivePlayback();
-    const socket = socketRef.current;
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      socket.send(
-        JSON.stringify({
-          event: "playback.interrupt",
-          payload: {
-            playback_token: playbackToken,
-            transcript_preview: transcriptPreview,
-          },
-        })
-      );
-    }
-    resetPlaybackToken(playbackToken);
-    clearPlaybackFallback(playbackToken);
-    utterancePendingRef.current = false;
-    interactionModeRef.current = "listening";
-    setPipeline((current) => ({
-      ...current,
-      stage: "Your turn",
-    }));
-    scheduleInterruptIdlePrompt();
   }
 
   function acceptPlaybackToken(playbackToken: string) {
@@ -764,6 +513,7 @@ export function LiveMonitorConsole({
         if (!acceptPlaybackToken(playbackToken)) {
           return;
         }
+        resetTurnTracking();
         interactionModeRef.current = "speaking";
         setPipeline((current) => ({
           ...current,
@@ -780,20 +530,11 @@ export function LiveMonitorConsole({
         if (activePlaybackTokenRef.current !== playbackToken) {
           return;
         }
-        if (route === "prefix") {
-          interactionModeRef.current = "processing";
-          setPipeline((current) => ({
-            ...current,
-            stage: firstTokenSeenRef.current ? "Generating answer" : "LLM review",
-          }));
-          return;
-        }
         resetPlaybackToken(playbackToken);
         interactionModeRef.current = "listening";
         utterancePendingRef.current = false;
-        speechActiveRef.current = false;
         responseStartedAtRef.current = null;
-        updatePartialTranscript("");
+        resetTurnTracking();
         if (pipeline.endpointDecision === "Handoff") {
           void finishSessionAfterHandoff();
           return;
@@ -809,6 +550,7 @@ export function LiveMonitorConsole({
         clearFinalizeSyncTimer();
         clearInterruptIdlePrompt();
         const text = String(incoming.payload.text ?? "");
+        lastTranscriptAtRef.current = performance.now();
         const sttPartialMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
         setPipeline((current) => ({
           ...current,
@@ -832,13 +574,13 @@ export function LiveMonitorConsole({
         activePlaybackTokenRef.current = null;
         localInterruptTriggeredRef.current = false;
         interactionModeRef.current = "processing";
+        resetTurnTracking();
         setBargeIn((current) => ({ ...current, stage: "STT finalizing" }));
         setPipeline((current) => ({
           ...current,
           stage: "LLM review",
           endpointDecision: current.endpointDecision,
           sttFinalMs,
-          prefixMs: null,
           firstTokenMs: null,
           totalMs: null,
           backendFirstTokenMs: null,
@@ -846,7 +588,6 @@ export function LiveMonitorConsole({
           ttsProvider: "-",
           ttsMode: "-",
         }));
-        updatePartialTranscript("");
         if (text) {
           setTurns((current) => [
             ...current,
@@ -856,62 +597,6 @@ export function LiveMonitorConsole({
             }),
           ]);
         }
-        return;
-      }
-
-      if (incoming.type === "prefix.response") {
-        clearFinalizeSyncTimer();
-        clearInterruptIdlePrompt();
-        stopBrowserTranscription();
-        const playbackToken = String(incoming.payload.playback_token ?? "");
-        if (!acceptPlaybackToken(playbackToken)) {
-          return;
-        }
-        const hasInlineAudio = typeof incoming.payload.audio_b64 === "string" && incoming.payload.audio_b64.length > 0;
-        const delivery = hasInlineAudio ? "inline" : typeof incoming.payload.delivery === "string" ? incoming.payload.delivery : "inline";
-        localInterruptTriggeredRef.current = false;
-        interactionModeRef.current = "speaking";
-        if (delivery !== "webrtc") {
-          void queueSpeechPlayback(incoming.payload, audioContextRef.current, {
-            playbackToken,
-            canPlay: () => !playbackToken || !invalidatedPlaybackTokensRef.current.has(playbackToken),
-            onStart: () => sendPlaybackEvent("playback.started", playbackToken),
-            onFinish: () => {
-              sendPlaybackEvent("playback.finished", playbackToken);
-              if (activePlaybackTokenRef.current === playbackToken) {
-                interactionModeRef.current = "processing";
-              }
-            },
-            registerBufferSource: (source) => {
-              activeBufferSourceRef.current = source;
-            },
-            registerHtmlAudio: (audio) => {
-              activeHtmlAudioRef.current = audio;
-            },
-          });
-        } else {
-          schedulePlaybackFallback(playbackToken, incoming.payload, () => {
-            if (activePlaybackTokenRef.current === playbackToken) {
-              interactionModeRef.current = "processing";
-            }
-          });
-        }
-        const prefixMs = responseStartedAtRef.current ? Math.round(performance.now() - responseStartedAtRef.current) : null;
-        setPipeline((current) => ({
-          ...current,
-          stage: "Playing reply",
-          endpointDecision: "Waiting",
-          prefixMs,
-          ttsProvider: String(incoming.payload.provider ?? current.ttsProvider),
-          ttsMode: hasInlineAudio ? "Inline audio" : delivery === "webrtc" ? "WebRTC audio" : "Browser fallback",
-        }));
-        setTurns((current) => [
-          ...current,
-          makeTurn("PREFIX", "prefix", String(incoming.payload.text ?? ""), {
-            latencyMs: prefixMs,
-            phaseLabel: "Prefix",
-          }),
-        ]);
         return;
       }
 
@@ -951,7 +636,6 @@ export function LiveMonitorConsole({
       if (incoming.type === "main.response") {
         clearFinalizeSyncTimer();
         clearInterruptIdlePrompt();
-        stopBrowserTranscription();
         const playbackToken = String(incoming.payload.playback_token ?? "");
         if (!acceptPlaybackToken(playbackToken)) {
           return;
@@ -975,16 +659,12 @@ export function LiveMonitorConsole({
               resetPlaybackToken(playbackToken);
               interactionModeRef.current = "listening";
               utterancePendingRef.current = false;
-              speechActiveRef.current = false;
               responseStartedAtRef.current = null;
-              updatePartialTranscript("");
+              resetTurnTracking();
               setPipeline((current) => ({
                 ...current,
                 stage: "Listening",
               }));
-              if (BROWSER_STT_ENABLED) {
-                startBrowserTranscription();
-              }
             },
             registerBufferSource: (source) => {
               activeBufferSourceRef.current = source;
@@ -1001,9 +681,8 @@ export function LiveMonitorConsole({
             resetPlaybackToken(playbackToken);
             interactionModeRef.current = "listening";
             utterancePendingRef.current = false;
-            speechActiveRef.current = false;
             responseStartedAtRef.current = null;
-            updatePartialTranscript("");
+            resetTurnTracking();
             setPipeline((current) => ({
               ...current,
               stage: "Listening",
@@ -1053,16 +732,12 @@ export function LiveMonitorConsole({
           stage: "Your turn",
         }));
         scheduleInterruptIdlePrompt();
-        if (BROWSER_STT_ENABLED) {
-          startBrowserTranscription();
-        }
         return;
       }
 
       if (incoming.type === "handoff.triggered") {
         clearFinalizeSyncTimer();
         clearInterruptIdlePrompt();
-        stopBrowserTranscription();
         const playbackToken = String(incoming.payload.playback_token ?? "");
         if (!acceptPlaybackToken(playbackToken)) {
           return;
@@ -1226,10 +901,11 @@ export function LiveMonitorConsole({
     lastTranscriptAtRef.current = 0;
     lastStableTranscriptAtRef.current = 0;
     lastPartialSignatureRef.current = "";
+    lastWordGrowthAtRef.current = 0;
+    lastWordSnapshotRef.current = "";
     setPipeline({ ...DEFAULT_PIPELINE, stage: "Listening" });
     setBargeIn(DEFAULT_BARGE_IN);
     utterancePendingRef.current = false;
-    speechActiveRef.current = false;
     firstTokenSeenRef.current = false;
     interactionModeRef.current = "listening";
     activePlaybackTokenRef.current = null;
@@ -1274,22 +950,6 @@ export function LiveMonitorConsole({
     finalizeCurrentUtteranceWithText(stage, "");
   }
 
-  function canAutoCommitTranscript(text: string) {
-    const normalized = normalizeForSpeech(text);
-    if (!normalized) {
-      return false;
-    }
-    if (shouldImmediateHandoffCommit(normalized) || shouldTriggerSpeechInterrupt(normalized)) {
-      return true;
-    }
-    const elapsed = turnStartedAtRef.current ? performance.now() - turnStartedAtRef.current : 0;
-    const words = normalized.split(" ").filter(Boolean);
-    if (elapsed >= MIN_AUTO_COMMIT_MS) {
-      return true;
-    }
-    return elapsed >= 900 && words.length >= 5;
-  }
-
   function finalizeCurrentUtteranceWithText(stage: string, text: string) {
     const currentSocket = socketRef.current;
     const activeSessionId = selectedSessionIdRef.current;
@@ -1297,8 +957,6 @@ export function LiveMonitorConsole({
       return;
     }
     clearInterruptIdlePrompt();
-    clearEndpointTimers();
-    speechActiveRef.current = false;
     utterancePendingRef.current = true;
     interactionModeRef.current = "processing";
     responseStartedAtRef.current = performance.now();
@@ -1312,17 +970,6 @@ export function LiveMonitorConsole({
       finalizeSyncTimerRef.current = null;
       void syncSessionDetail(activeSessionId);
     }, 4500);
-  }
-
-  function commitCurrentUtterance(stage: string, text: string, endpointDecision: string) {
-    if (!canAutoCommitTranscript(text)) {
-      return;
-    }
-    setPipeline((current) => ({
-      ...current,
-      endpointDecision,
-    }));
-    finalizeCurrentUtteranceWithText(stage, text);
   }
 
   function sendSessionEnd() {
@@ -1354,157 +1001,6 @@ export function LiveMonitorConsole({
     );
   }
 
-  function startBrowserTranscription() {
-    if (!BROWSER_STT_ENABLED) {
-      return;
-    }
-    const Recognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
-    if (!Recognition || speechRecognitionActiveRef.current || !mediaStreamRef.current) {
-      return;
-    }
-
-    const recognition = speechRecognitionRef.current ?? new Recognition();
-    speechRecognitionRef.current = recognition;
-    recognition.lang = "tr-TR";
-    recognition.interimResults = true;
-    recognition.continuous = false;
-    recognition.maxAlternatives = 1;
-    recognition.onresult = (event) => {
-      let aggregateInterimText = "";
-      let aggregateFinalText = "";
-
-      for (let index = 0; index < event.results.length; index += 1) {
-        const result = event.results[index];
-        const transcript = result?.[0]?.transcript?.trim() ?? "";
-        if (!transcript) {
-          continue;
-        }
-        if (result.isFinal) {
-          aggregateFinalText += `${transcript} `;
-        } else {
-          aggregateInterimText += `${transcript} `;
-        }
-      }
-
-      const partialText = `${aggregateFinalText}${aggregateInterimText}`.trim();
-      if (partialText) {
-        const speakingMode = interactionModeRef.current === "speaking" || interactionModeRef.current === "interrupt_candidate";
-        if (!turnStartedAtRef.current) {
-          turnStartedAtRef.current = performance.now();
-        }
-        const now = performance.now();
-        lastTranscriptAtRef.current = now;
-        const normalizedPartial = normalizeForSpeech(partialText);
-        if (partialText !== lastPartialSignatureRef.current) {
-          lastPartialSignatureRef.current = partialText;
-          lastStableTranscriptAtRef.current = now;
-        }
-        if (didWordGrowthOccur(lastWordSnapshotRef.current, normalizedPartial)) {
-          lastWordSnapshotRef.current = normalizedPartial;
-          lastWordGrowthAtRef.current = now;
-        }
-        const strongInterrupt = shouldTriggerSpeechInterrupt(partialText);
-        if (speakingMode && !localInterruptTriggeredRef.current) {
-          if (!strongInterrupt) {
-            updatePartialTranscript("");
-            setPipeline((current) => ({
-              ...current,
-              stage: "Waiting for user interrupt",
-            }));
-            return;
-          }
-          requestPlaybackInterrupt(partialText);
-        }
-        clearInterruptIdlePrompt();
-        const sttPartialMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
-        setPipeline((current) => ({
-          ...current,
-          stage: "Voice transcribing",
-          sttPartialMs,
-        }));
-        updatePartialTranscript(partialText);
-        scheduleEndpointTimers(partialText);
-
-        if (!speakingMode && !utterancePendingRef.current && shouldImmediateHandoffCommit(partialText)) {
-          commitCurrentUtterance("LLM review", partialText, "Immediate handoff intent");
-          return;
-        }
-
-        if (
-          !speakingMode &&
-          !utterancePendingRef.current &&
-          shouldEarlyCommitTranscript(partialText) &&
-          (performance.now() - lastStableTranscriptAtRef.current) > EARLY_COMMIT_STABILITY_MS &&
-          (performance.now() - lastTranscriptAtRef.current) > EARLY_COMMIT_SETTLE_MS
-        ) {
-          commitCurrentUtterance("LLM review", partialText, "Intent commit");
-          return;
-        }
-      }
-
-      if (aggregateFinalText.trim()) {
-        const committedText = chooseCommittedTranscript(
-          aggregateFinalText.trim(),
-          partialTranscriptRef.current.trim() || partialText
-        );
-        if (interactionModeRef.current === "speaking" || interactionModeRef.current === "interrupt_candidate") {
-          requestPlaybackInterrupt(committedText);
-        }
-        clearInterruptIdlePrompt();
-        const sttFinalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
-        lastPartialSignatureRef.current = "";
-        lastStableTranscriptAtRef.current = 0;
-        lastWordSnapshotRef.current = "";
-        lastWordGrowthAtRef.current = 0;
-        clearEndpointTimers();
-        setPipeline((current) => ({
-          ...current,
-          stage: "LLM review",
-          sttFinalMs,
-        }));
-        if (!utterancePendingRef.current) {
-          commitCurrentUtterance("LLM review", committedText, "Browser final");
-        }
-      }
-    };
-    recognition.onerror = (event) => {
-      speechRecognitionActiveRef.current = false;
-      if (event.error !== "aborted" && event.error !== "no-speech") {
-        setMicError(`Browser STT error: ${event.error}`);
-      }
-    };
-    recognition.onend = () => {
-      speechRecognitionActiveRef.current = false;
-      if (mediaStreamRef.current) {
-        window.setTimeout(() => {
-          startBrowserTranscription();
-        }, 120);
-      }
-    };
-
-    try {
-      recognition.start();
-      speechRecognitionActiveRef.current = true;
-    } catch {
-      speechRecognitionActiveRef.current = false;
-    }
-  }
-
-  function stopBrowserTranscription() {
-    if (!BROWSER_STT_ENABLED) {
-      return;
-    }
-    if (!speechRecognitionRef.current) {
-      return;
-    }
-    speechRecognitionActiveRef.current = false;
-    try {
-      speechRecognitionRef.current.stop();
-    } catch {
-      return;
-    }
-  }
-
   async function startMicrophoneCapture() {
     const socket = socketRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN || !selectedSessionIdRef.current) {
@@ -1517,16 +1013,12 @@ export function LiveMonitorConsole({
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
         },
       });
       const [track] = stream.getAudioTracks();
       if (!track) {
         throw new Error("No microphone track was created");
       }
-      await applyPreferredTrackConstraints(track);
       setAudioProcessing(readTrackAudioSettings(track));
 
       const peerConnection = new RTCPeerConnection();
@@ -1555,99 +1047,13 @@ export function LiveMonitorConsole({
       });
       await peerConnection.setRemoteDescription(answer as RTCSessionDescriptionInit);
 
-      const audioContext = new AudioContext();
-      const source = audioContext.createMediaStreamSource(stream);
-      const processor = audioContext.createScriptProcessor(4096, 1, 1);
-      const monitorGain = audioContext.createGain();
-      monitorGain.gain.value = 0;
-      await audioContext.resume();
-
-      processor.onaudioprocess = (event) => {
-        const speakingMode =
-          interactionModeRef.current === "speaking" || interactionModeRef.current === "interrupt_candidate";
-        if (speakingMode) {
-          return;
-        }
-        const input = event.inputBuffer.getChannelData(0);
-        const rms = calculateRms(input);
-        const now = performance.now();
-        const partialText = partialTranscriptRef.current.trim();
-        const silenceCommitMs = getSilenceCommitMs(partialText);
-        const stabilityCommitMs = getStabilityCommitMs(partialText);
-        if (rms > 0.018) {
-          if (!speechActiveRef.current) {
-            turnStartedAtRef.current = now;
-            responseStartedAtRef.current = null;
-            lastTranscriptAtRef.current = 0;
-            lastWordGrowthAtRef.current = now;
-            lastWordSnapshotRef.current = "";
-            setPipeline({
-              ...DEFAULT_PIPELINE,
-              stage: "Listening",
-              turnStartedAt: now,
-            });
-          }
-          speechActiveRef.current = true;
-          lastSpeechAtRef.current = now;
-        } else if (
-          speechActiveRef.current &&
-          !utterancePendingRef.current &&
-          interactionModeRef.current !== "speaking" &&
-          interactionModeRef.current !== "interrupt_candidate" &&
-          partialText &&
-          (now - lastSpeechAtRef.current) > silenceCommitMs &&
-          (now - lastTranscriptAtRef.current) > TRANSCRIPT_SETTLE_MS
-        ) {
-          commitCurrentUtterance("LLM review", partialText, getSilenceCommitLabel(partialText));
-        } else if (
-          !utterancePendingRef.current &&
-          interactionModeRef.current !== "speaking" &&
-          interactionModeRef.current !== "interrupt_candidate" &&
-          partialText &&
-          lastStableTranscriptAtRef.current > 0 &&
-          (now - lastStableTranscriptAtRef.current) > stabilityCommitMs
-        ) {
-          commitCurrentUtterance("LLM review", partialText, getStabilityCommitLabel(partialText));
-        } else if (
-          speechActiveRef.current &&
-          !utterancePendingRef.current &&
-          interactionModeRef.current !== "speaking" &&
-          interactionModeRef.current !== "interrupt_candidate" &&
-          (now - lastSpeechAtRef.current) > MAX_WAIT_AFTER_LAST_SPEECH_MS
-        ) {
-          setPipeline((current) => ({
-            ...current,
-            endpointDecision: "Silence timeout",
-          }));
-          finalizeCurrentUtterance("Voice transcribing");
-        }
-      };
-
-      source.connect(processor);
-      processor.connect(monitorGain);
-      monitorGain.connect(audioContext.destination);
-
       mediaStreamRef.current = stream;
-      audioContextRef.current = audioContext;
-      sourceNodeRef.current = source;
-      processorRef.current = processor;
-      monitorGainRef.current = monitorGain;
       setMicError("");
       setMicState("recording");
-      if (BROWSER_STT_ENABLED) {
-        startBrowserTranscription();
-      }
     } catch (error) {
       await closePeerConnection();
       mediaStreamRef.current?.getTracks().forEach((currentTrack) => currentTrack.stop());
       mediaStreamRef.current = null;
-      if (audioContextRef.current) {
-        await audioContextRef.current.close();
-        audioContextRef.current = null;
-      }
-      processorRef.current = null;
-      sourceNodeRef.current = null;
-      monitorGainRef.current = null;
       setMicState("error");
       setMicError(error instanceof Error ? error.message : "Microphone access failed");
     }
@@ -1657,29 +1063,14 @@ export function LiveMonitorConsole({
     const socket = socketRef.current;
     const activeSessionId = selectedSessionIdRef.current;
 
-    processorRef.current?.disconnect();
-    sourceNodeRef.current?.disconnect();
-    monitorGainRef.current?.disconnect();
-    processorRef.current = null;
-    sourceNodeRef.current = null;
-    monitorGainRef.current = null;
-
     mediaStreamRef.current?.getTracks().forEach((track) => track.stop());
     mediaStreamRef.current = null;
-    stopBrowserTranscription();
-
-    if (audioContextRef.current) {
-      await audioContextRef.current.close();
-      audioContextRef.current = null;
-    }
     await closePeerConnection();
 
     if (micState !== "error") {
       setMicState("idle");
     }
     clearInterruptIdlePrompt();
-    clearEndpointTimers();
-    speechActiveRef.current = false;
     utterancePendingRef.current = false;
     interactionModeRef.current = "listening";
     activePlaybackTokenRef.current = null;
@@ -1695,8 +1086,6 @@ export function LiveMonitorConsole({
     stopActivePlayback();
 
     if (sendFinalization && socket && socket.readyState === WebSocket.OPEN && activeSessionId) {
-      utterancePendingRef.current = true;
-      socket.send(JSON.stringify({ event: "transcript.final", payload: { text: "" } }));
       socket.send(JSON.stringify({ event: "session.end" }));
     }
     if (activeSessionId) {
@@ -2071,7 +1460,6 @@ function upsertSession(current: SessionSummary[], sessionId: string, patch: Part
 function bubbleLabel(role: string) {
   if (role === "USER") return "Customer";
   if (role === "ASSISTANT") return "Agent";
-  if (role === "PREFIX") return "Prefix";
   if (role === "HANDOFF") return "Handoff";
   return role;
 }
@@ -2079,7 +1467,6 @@ function bubbleLabel(role: string) {
 function bubbleTone(role: string) {
   if (role === "USER") return "border-primary/25 bg-primary text-primary-foreground";
   if (role === "ASSISTANT") return "border-border/70 bg-background text-foreground";
-  if (role === "PREFIX") return "border-border/70 bg-muted/60 text-foreground";
   if (role === "HANDOFF") return "border-destructive/30 bg-destructive/10 text-destructive";
   return "border-border/70 bg-card text-foreground";
 }
@@ -2136,10 +1523,10 @@ function getLiveStatusLatency(pipeline: PipelineState) {
     return pipeline.sttFinalMs ?? pipeline.sttPartialMs;
   }
   if (pipeline.stage === "LLM review" || pipeline.stage === "Generating answer") {
-    return pipeline.firstTokenMs ?? pipeline.prefixMs ?? pipeline.sttFinalMs;
+    return pipeline.firstTokenMs ?? pipeline.sttFinalMs;
   }
   if (pipeline.stage === "Playing reply") {
-    return pipeline.totalMs ?? pipeline.prefixMs;
+    return pipeline.totalMs;
   }
   return null;
 }
@@ -2154,49 +1541,16 @@ function formatBargeInStage(stage: string) {
   return stage;
 }
 
-async function applyPreferredTrackConstraints(track: MediaStreamTrack) {
-  if (typeof track.applyConstraints !== "function") {
-    return;
-  }
-  const capabilities = typeof track.getCapabilities === "function" ? track.getCapabilities() : {};
-  const supportedModes = "echoCancellationMode" in capabilities ? (capabilities as Record<string, unknown>).echoCancellationMode : undefined;
-  const allSupported = Array.isArray(supportedModes) && supportedModes.includes("all");
-
-  try {
-    if (allSupported) {
-      await track.applyConstraints({
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        // @ts-expect-error experimental browser field
-        echoCancellationMode: "all",
-      });
-      return;
-    }
-    await track.applyConstraints({
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    });
-  } catch {}
-}
-
 function readTrackAudioSettings(track: MediaStreamTrack): AudioProcessingState {
   const settings = typeof track.getSettings === "function" ? track.getSettings() : {};
   return {
-    echoCancellation: coerceBooleanSetting(settings.echoCancellation),
-    noiseSuppression: coerceBooleanSetting(settings.noiseSuppression),
-    autoGainControl: coerceBooleanSetting(settings.autoGainControl),
-    echoCancellationMode: typeof (settings as Record<string, unknown>).echoCancellationMode === "string"
-      ? String((settings as Record<string, unknown>).echoCancellationMode)
-      : null,
+    echoCancellation: null,
+    noiseSuppression: null,
+    autoGainControl: null,
+    echoCancellationMode: null,
     sampleRate: typeof settings.sampleRate === "number" ? settings.sampleRate : null,
     channelCount: typeof settings.channelCount === "number" ? settings.channelCount : null,
   };
-}
-
-function coerceBooleanSetting(value: unknown) {
-  return typeof value === "boolean" ? value : null;
 }
 
 function formatToggleValue(value: boolean | null) {
@@ -2204,26 +1558,6 @@ function formatToggleValue(value: boolean | null) {
     return "Unavailable";
   }
   return value ? "On" : "Off";
-}
-
-function shouldTriggerSpeechInterrupt(text: string) {
-  const normalized = normalizeForSpeech(text);
-  if (!normalized) {
-    return false;
-  }
-  if (INTERRUPT_PHRASES.some((phrase) => normalized.includes(phrase))) {
-    return true;
-  }
-  const words = normalized.split(" ").filter(Boolean);
-  return words.length >= 2 || normalized.length >= 10;
-}
-
-function shouldEarlyCommitTranscript(text: string) {
-  const normalized = normalizeForSpeech(text);
-  if (!normalized) {
-    return false;
-  }
-  return EARLY_COMMIT_PHRASES.some((phrase) => normalized.includes(phrase));
 }
 
 function shouldImmediateHandoffCommit(text: string) {
@@ -2236,71 +1570,6 @@ function shouldImmediateHandoffCommit(text: string) {
   return hasRepresentative && hasTransferVerb;
 }
 
-function getSilenceCommitMs(text: string) {
-  const normalized = normalizeForSpeech(text);
-  if (!normalized) {
-    return SILENCE_ENDPOINT_MS;
-  }
-  const words = normalized.split(" ").filter(Boolean);
-  if (shouldEarlyCommitTranscript(normalized)) {
-    return 700;
-  }
-  if (words.length <= 4) {
-    return 900;
-  }
-  if (words.length >= 10) {
-    return 700;
-  }
-  return 760;
-}
-
-function getStabilityCommitMs(text: string) {
-  const normalized = normalizeForSpeech(text);
-  if (!normalized) {
-    return PARTIAL_STABILITY_COMMIT_MS;
-  }
-  const words = normalized.split(" ").filter(Boolean);
-  if (shouldEarlyCommitTranscript(normalized)) {
-    return 800;
-  }
-  if (words.length <= 4) {
-    return 1100;
-  }
-  if (words.length >= 10) {
-    return 900;
-  }
-  return 950;
-}
-
-function getNoWordGrowthCommitMs(text: string) {
-  const normalized = normalizeForSpeech(text);
-  if (!normalized) {
-    return NO_WORD_GROWTH_COMMIT_MS;
-  }
-  if (shouldEarlyCommitTranscript(normalized)) {
-    return 1000;
-  }
-  const words = normalized.split(" ").filter(Boolean);
-  if (words.length <= 4) {
-    return 1600;
-  }
-  if (words.length >= 10) {
-    return 1800;
-  }
-  return 1500;
-}
-
-function getSilenceCommitLabel(text: string) {
-  return shouldEarlyCommitTranscript(text) ? "Silence + intent commit" : "Silence commit";
-}
-
-function getStabilityCommitLabel(text: string) {
-  return shouldEarlyCommitTranscript(text) ? "Intent + stable partial" : "Stable partial commit";
-}
-
-function getNoWordGrowthCommitLabel(text: string) {
-  return shouldEarlyCommitTranscript(text) ? "Intent + no new words" : "No new words commit";
-}
 
 function chooseCommittedTranscript(finalText: string, fallbackPartialText: string) {
   const normalizedFinal = normalizeForSpeech(finalText);
@@ -2337,21 +1606,6 @@ function chooseCommittedTranscript(finalText: string, fallbackPartialText: strin
   return finalLooksTruncated || fallbackContainsIntentTerms || finalLooksSuspiciouslyShort
     ? fallbackPartialText.trim()
     : finalText.trim();
-}
-
-function didWordGrowthOccur(previous: string, current: string) {
-  if (!current) {
-    return false;
-  }
-  if (!previous) {
-    return true;
-  }
-  const previousWords = previous.split(" ").filter(Boolean);
-  const currentWords = current.split(" ").filter(Boolean);
-  if (currentWords.length > previousWords.length) {
-    return true;
-  }
-  return current !== previous;
 }
 
 function normalizeForSpeech(text: string) {
@@ -2465,9 +1719,7 @@ function getPipelineRoadmapSteps(pipeline: PipelineState) {
       label: "Review",
       metric: pipeline.firstTokenMs !== null
         ? `${pipeline.firstTokenMs.toFixed(0)} ms first token`
-        : pipeline.prefixMs !== null
-          ? `${pipeline.prefixMs.toFixed(0)} ms prefix`
-          : "Waiting",
+        : "Waiting",
     },
     {
       label: "Reply",
@@ -2531,52 +1783,6 @@ function floatTo16BitPCM(buffer: Float32Array) {
     output[index] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
   }
   return output;
-}
-
-async function decodePlaybackReferencePcm(audioB64: string, audioContext: AudioContext | null) {
-  if (typeof window === "undefined" || !audioB64) {
-    return new Int16Array();
-  }
-
-  const binary = atob(audioB64);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-
-  const context = audioContext ?? new AudioContext();
-  const shouldClose = audioContext === null;
-  try {
-    await context.resume();
-    const audioBuffer = await context.decodeAudioData(bytes.buffer.slice(0));
-    const channelData = audioBuffer.getChannelData(0);
-    return floatTo16BitPCM(downsampleBuffer(channelData, audioBuffer.sampleRate, 16000));
-  } finally {
-    if (shouldClose) {
-      await context.close();
-    }
-  }
-}
-
-function arrayBufferToBase64(buffer: ArrayBuffer) {
-  let binary = "";
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-
-  for (let index = 0; index < bytes.length; index += chunkSize) {
-    const chunk = bytes.subarray(index, index + chunkSize);
-    binary += String.fromCharCode(...chunk);
-  }
-
-  return btoa(binary);
-}
-
-function calculateRms(buffer: Float32Array) {
-  let sum = 0;
-  for (let index = 0; index < buffer.length; index += 1) {
-    sum += buffer[index] * buffer[index];
-  }
-  return Math.sqrt(sum / buffer.length);
 }
 
 async function playBase64Audio(

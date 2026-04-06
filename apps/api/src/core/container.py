@@ -12,6 +12,7 @@ from src.services.live_session import LiveSessionService
 from src.services.retrieval import RetrievalService
 from src.services.rtc import RTCService
 from src.services.session_orchestrator import SessionOrchestrator
+from src.services.speech_segmenter import SileroVADService, SpeechSegmenter
 from src.services.stt import ProviderSTTAdapter, PassthroughSTTAdapter
 from src.services.tts import ProviderTTSService, TTSSimulator
 from src.services.vector_store import VectorStoreService
@@ -30,6 +31,7 @@ class ServiceContainer:
     retrieval_service: RetrievalService
     handoff_service: HandoffService
     barge_in: BargeInEngine
+    speech_segmenter: SpeechSegmenter
     orchestrator: SessionOrchestrator
     live_session: LiveSessionService
     rtc_service: RTCService
@@ -46,6 +48,7 @@ def build_container(settings: Settings) -> ServiceContainer:
     retrieval_service = RetrievalService(settings, vector_store)
     handoff_service = HandoffService(settings)
     barge_in = BargeInEngine(settings)
+    speech_segmenter = SpeechSegmenter(settings, vad_service=SileroVADService())
     orchestrator = SessionOrchestrator(
         llm_service,
         retrieval_service,
@@ -66,6 +69,7 @@ def build_container(settings: Settings) -> ServiceContainer:
         retrieval_service=retrieval_service,
         handoff_service=handoff_service,
         barge_in=barge_in,
+        speech_segmenter=speech_segmenter,
         orchestrator=orchestrator,
         live_session=None,  # type: ignore[arg-type]
         rtc_service=None,  # type: ignore[arg-type]

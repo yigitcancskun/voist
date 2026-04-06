@@ -51,7 +51,7 @@ class FakeToxicityClassifier:
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_emits_prefix_and_main_tokens():
+async def test_orchestrator_emits_main_tokens():
     orchestrator = SessionOrchestrator(
         llm_service=FakeLLMService(),
         retrieval_service=FakeRetrievalService(),
@@ -92,8 +92,8 @@ async def test_orchestrator_emits_prefix_and_main_tokens():
         publish=publish,
     )
 
-    assert any(event.type == "prefix.response" for event in events)
     assert any(event.type == "llm.token" for event in events)
+    assert any(event.type == "main.response" for event in events)
 
 
 @pytest.mark.asyncio

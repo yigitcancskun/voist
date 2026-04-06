@@ -59,6 +59,14 @@ class Settings(BaseSettings):
     barge_in_gate2_window_ms: int = 360
     barge_in_speech_threshold: float = 0.72
     rtc_enabled: bool = True
+    silero_vad_enabled: bool = True
+    silero_vad_frame_ms: int = 32
+    silero_vad_start_threshold: float = 0.52
+    silero_vad_end_threshold: float = 0.35
+    silero_vad_positive_frames_required: int = 2
+    silero_vad_pre_roll_ms: int = 220
+    silero_vad_min_silence_ms: int = 1100
+    silero_vad_max_utterance_ms: int = 12000
     toxicity_model_id: str = "cagrigungor/turkishtoxic-classifier"
     toxicity_onnx_path: str = str(REPO_ROOT / "data" / "models" / "turkishtoxic-classifier.onnx")
     toxicity_max_length: int = 256
