@@ -18,6 +18,7 @@ from src.schemas.session import (
     OutboundEvent,
     PlaybackFinishedEvent,
     PlaybackInterruptEvent,
+    PlaybackReferenceEvent,
     PlaybackStartedEvent,
     SessionEndEvent,
     SessionStartEvent,
@@ -29,6 +30,7 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 active_sockets: WeakSet[WebSocket] = WeakSet()
 audio_buffers: dict[str, bytearray] = {}
+raw_audio_buffers: dict[str, bytearray] = {}
 partial_transcript_text: dict[str, str] = {}
 partial_transcript_bytes: dict[str, int] = {}
 partial_transcript_at: dict[str, float] = {}
@@ -63,6 +65,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
         vad_score: float | None = None,
         speech_score: float | None = None,
         playback_token: str | None = None,
+        echo_similarity: float | None = None,
+        echo_state: str | None = None,
+        reference_active: bool | None = None,
     ) -> None:
         await publish(
             OutboundEvent(
@@ -74,6 +79,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     "vad_score": vad_score,
                     "speech_score": speech_score,
                     "playback_token": playback_token,
+                    "echo_similarity": echo_similarity,
+                    "echo_state": echo_state,
+                    "reference_active": reference_active,
                 },
             )
         )
@@ -93,6 +101,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         await db.flush()
                     active_session_id = session.id
                     audio_buffers[session.id] = bytearray()
+                    raw_audio_buffers[session.id] = bytearray()
                     partial_transcript_text[session.id] = ""
                     partial_transcript_bytes[session.id] = 0
                     partial_transcript_at[session.id] = 0.0
@@ -113,20 +122,26 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     if not session:
                         continue
                     audio_bytes = base64.b64decode(payload.payload.data)
-                    audio_buffers.setdefault(session.id, bytearray()).extend(audio_bytes)
+                    raw_audio_buffers.setdefault(session.id, bytearray()).extend(audio_bytes)
                     if container.settings.barge_in_enabled:
-                        for event in container.barge_in.process_chunk(
+                        result = container.barge_in.process_chunk(
                             session.id,
                             audio_bytes,
                             agent_speaking=container.orchestrator.is_agent_speaking(session.id),
                             timestamp_ms=int(time.time() * 1000),
-                        ):
+                        )
+                        if result.filtered_audio:
+                            audio_buffers.setdefault(session.id, bytearray()).extend(result.filtered_audio)
+                        for event in result.events:
                             if event.kind == "candidate":
                                 await publish_barge_in(
                                     session.id,
                                     stage="gate1_candidate",
                                     timestamp_ms=event.timestamp_ms,
                                     vad_score=event.vad_score,
+                                    echo_similarity=event.echo_similarity,
+                                    echo_state=event.echo_state,
+                                    reference_active=result.reference_active,
                                 )
                                 await publish(
                                     OutboundEvent(
@@ -144,6 +159,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                                     stage="gate2_check",
                                     timestamp_ms=event.timestamp_ms,
                                     vad_score=event.vad_score,
+                                    echo_similarity=event.echo_similarity,
+                                    echo_state=event.echo_state,
+                                    reference_active=result.reference_active,
                                 )
                             elif event.kind == "gate2_rejected":
                                 await publish_barge_in(
@@ -152,6 +170,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                                     timestamp_ms=event.timestamp_ms,
                                     vad_score=event.vad_score,
                                     speech_score=event.speech_score,
+                                    echo_similarity=event.echo_similarity,
+                                    echo_state=event.echo_state,
+                                    reference_active=result.reference_active,
                                 )
                             elif event.kind == "interrupt":
                                 playback_token = container.orchestrator.interrupt_response(session.id)
@@ -166,6 +187,9 @@ async def live_session_socket(websocket: WebSocket) -> None:
                                     vad_score=event.vad_score,
                                     speech_score=event.speech_score,
                                     playback_token=playback_token,
+                                    echo_similarity=event.echo_similarity,
+                                    echo_state=event.echo_state,
+                                    reference_active=result.reference_active,
                                 )
                                 await publish(
                                     OutboundEvent(
@@ -176,9 +200,13 @@ async def live_session_socket(websocket: WebSocket) -> None:
                                             "reason": "speech_barge_in",
                                             "speech_score": event.speech_score,
                                             "playback_token": playback_token,
+                                            "echo_similarity": event.echo_similarity,
+                                            "echo_state": event.echo_state,
                                         },
                                     )
                                 )
+                    else:
+                        audio_buffers.setdefault(session.id, bytearray()).extend(audio_bytes)
                     partial_text = ""
                     if not container.orchestrator.is_agent_speaking(session.id):
                         partial_text = await _maybe_emit_partial_transcript(
@@ -211,9 +239,14 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     payload = PlaybackStartedEvent.model_validate(message)
                     container.orchestrator.mark_playback_started(active_session_id, payload.payload.playback_token)
 
+                elif message_type == "playback.reference" and active_session_id:
+                    payload = PlaybackReferenceEvent.model_validate(message)
+                    container.barge_in.ingest_reference(active_session_id, base64.b64decode(payload.payload.data))
+
                 elif message_type == "playback.finished" and active_session_id:
                     payload = PlaybackFinishedEvent.model_validate(message)
                     container.orchestrator.mark_playback_finished(active_session_id, payload.payload.playback_token)
+                    container.barge_in.finish_reference(active_session_id)
 
                 elif message_type == "playback.interrupt" and active_session_id:
                     payload = PlaybackInterruptEvent.model_validate(message)
@@ -251,18 +284,29 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     if not session:
                         continue
                     user_wav_bytes: bytes | None = None
+                    filtered_buffer = bytes(audio_buffers.get(active_session_id, bytearray()))
+                    raw_buffer = bytes(raw_audio_buffers.get(active_session_id, bytearray()))
                     final_text = payload.payload.text.strip()
-                    if not final_text and active_session_id in audio_buffers:
-                        user_wav_bytes = _pcm16_to_wav_bytes(bytes(audio_buffers[active_session_id]))
+                    if not final_text and filtered_buffer:
+                        user_wav_bytes = _pcm16_to_wav_bytes(filtered_buffer)
                         try:
                             transcribed = await container.stt_adapter.transcribe_audio(user_wav_bytes)
                             final_text = transcribed.text
                         except Exception:
                             logger.exception("stt.final_transcribe_failed call_id=%s", session.id)
+                    if not final_text and raw_buffer and raw_buffer != filtered_buffer:
+                        user_wav_bytes = _pcm16_to_wav_bytes(raw_buffer)
+                        try:
+                            transcribed = await container.stt_adapter.transcribe_audio(user_wav_bytes)
+                            final_text = transcribed.text
+                        except Exception:
+                            logger.exception("stt.final_transcribe_failed_raw call_id=%s", session.id)
                     if not final_text:
                         final_text = partial_transcript_text.get(active_session_id, "").strip()
-                    elif active_session_id in audio_buffers and audio_buffers[active_session_id]:
-                        user_wav_bytes = _pcm16_to_wav_bytes(bytes(audio_buffers[active_session_id]))
+                    if raw_buffer:
+                        user_wav_bytes = _pcm16_to_wav_bytes(raw_buffer)
+                    elif filtered_buffer:
+                        user_wav_bytes = _pcm16_to_wav_bytes(filtered_buffer)
                     segment = await container.stt_adapter.validate_segment(final_text, None)
                     if not segment.text:
                         segment = replace(
@@ -271,6 +315,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         )
                     if not segment.text:
                         audio_buffers[session.id] = bytearray()
+                        raw_audio_buffers[session.id] = bytearray()
                         partial_transcript_text[session.id] = ""
                         partial_transcript_bytes[session.id] = 0
                         partial_transcript_at[session.id] = 0.0
@@ -301,6 +346,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                         )
                     )
                     audio_buffers[session.id] = bytearray()
+                    raw_audio_buffers[session.id] = bytearray()
                     partial_transcript_text[session.id] = ""
                     partial_transcript_bytes[session.id] = 0
                     partial_transcript_at[session.id] = 0.0
@@ -318,6 +364,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                     session.ended_at = datetime.utcnow()
                     await db.commit()
                     audio_buffers.pop(session.id, None)
+                    raw_audio_buffers.pop(session.id, None)
                     partial_transcript_text.pop(session.id, None)
                     partial_transcript_bytes.pop(session.id, None)
                     partial_transcript_at.pop(session.id, None)
@@ -327,6 +374,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
             active_sockets.discard(websocket)
             if active_session_id:
                 audio_buffers.pop(active_session_id, None)
+                raw_audio_buffers.pop(active_session_id, None)
                 partial_transcript_text.pop(active_session_id, None)
                 partial_transcript_bytes.pop(active_session_id, None)
                 partial_transcript_at.pop(active_session_id, None)
@@ -337,6 +385,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
                 active_sockets.discard(websocket)
                 if active_session_id:
                     audio_buffers.pop(active_session_id, None)
+                    raw_audio_buffers.pop(active_session_id, None)
                     partial_transcript_text.pop(active_session_id, None)
                     partial_transcript_bytes.pop(active_session_id, None)
                     partial_transcript_at.pop(active_session_id, None)
@@ -348,6 +397,7 @@ async def live_session_socket(websocket: WebSocket) -> None:
             active_sockets.discard(websocket)
             if active_session_id:
                 audio_buffers.pop(active_session_id, None)
+                raw_audio_buffers.pop(active_session_id, None)
                 partial_transcript_text.pop(active_session_id, None)
                 partial_transcript_bytes.pop(active_session_id, None)
                 partial_transcript_at.pop(active_session_id, None)

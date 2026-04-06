@@ -16,11 +16,14 @@ class BargeInEvent:
     timestamp_ms: int
     vad_score: float | None = None
     speech_score: float | None = None
+    echo_similarity: float | None = None
+    echo_state: str | None = None
     captured_audio: bytes = b""
 
 
 @dataclass(slots=True)
 class _SessionState:
+    reference_buffer: bytearray = field(default_factory=bytearray)
     ring_buffer: bytearray = field(default_factory=bytearray)
     frame_buffer: bytearray = field(default_factory=bytearray)
     candidate_audio: bytearray = field(default_factory=bytearray)
@@ -30,6 +33,18 @@ class _SessionState:
     candidate_emitted: bool = False
     gate2_checked: bool = False
     gate2_rejected_emitted: bool = False
+    last_echo_similarity: float = 0.0
+    last_echo_state: str = "customer_speech"
+    reference_active: bool = False
+
+
+@dataclass(slots=True)
+class BargeInProcessResult:
+    events: list[BargeInEvent]
+    filtered_audio: bytes
+    echo_similarity: float
+    echo_state: str
+    reference_active: bool
 
 
 class BargeInEngine:
@@ -51,10 +66,30 @@ class BargeInEngine:
         self._ring_buffer_bytes = int(settings.barge_in_ring_buffer_ms * 16_000 / 1000) * 2
         self._pre_roll_bytes = int(settings.barge_in_pre_roll_ms * 16_000 / 1000) * 2
         self._gate2_window_bytes = int(settings.barge_in_gate2_window_ms * 16_000 / 1000) * 2
+        self._reference_buffer_bytes = int(settings.barge_in_reference_buffer_ms * 16_000 / 1000) * 2
+        self._reference_search_bytes = int(settings.barge_in_reference_search_ms * 16_000 / 1000) * 2
 
     def reset_session(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
+
+    def ingest_reference(self, session_id: str, audio_bytes: bytes) -> None:
+        if not audio_bytes:
+            return
+
+        with self._lock:
+            state = self._sessions.setdefault(session_id, _SessionState())
+            state.reference_buffer.extend(audio_bytes)
+            if len(state.reference_buffer) > self._reference_buffer_bytes:
+                del state.reference_buffer[:-self._reference_buffer_bytes]
+            state.reference_active = True
+
+    def finish_reference(self, session_id: str) -> None:
+        with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None:
+                return
+            state.reference_active = False
 
     def process_chunk(
         self,
@@ -63,13 +98,18 @@ class BargeInEngine:
         *,
         agent_speaking: bool,
         timestamp_ms: int,
-    ) -> list[BargeInEvent]:
+    ) -> BargeInProcessResult:
         if not audio_bytes:
-            return []
+            return BargeInProcessResult([], b"", 0.0, "customer_speech", False)
 
         with self._lock:
             state = self._sessions.setdefault(session_id, _SessionState())
-            state.ring_buffer.extend(audio_bytes)
+            filtered_audio, echo_similarity, echo_state = self._filter_echo(state, audio_bytes, agent_speaking=agent_speaking)
+
+            state.last_echo_similarity = echo_similarity
+            state.last_echo_state = echo_state
+
+            state.ring_buffer.extend(filtered_audio)
             if len(state.ring_buffer) > self._ring_buffer_bytes:
                 del state.ring_buffer[:-self._ring_buffer_bytes]
 
@@ -80,14 +120,16 @@ class BargeInEngine:
                 state.negative_frames = 0
                 state.candidate_active = False
                 state.candidate_emitted = False
-                return []
+                return BargeInProcessResult([], filtered_audio, echo_similarity, echo_state, state.reference_active)
 
-            state.frame_buffer.extend(audio_bytes)
+            state.frame_buffer.extend(filtered_audio)
             events: list[BargeInEvent] = []
 
             while len(state.frame_buffer) >= self._frame_bytes:
                 frame = bytes(state.frame_buffer[:self._frame_bytes])
                 del state.frame_buffer[:self._frame_bytes]
+                if not frame or not any(frame):
+                    continue
                 vad_score = self._vad_score(frame)
 
                 if vad_score >= self.settings.barge_in_vad_threshold:
@@ -106,11 +148,27 @@ class BargeInEngine:
                 if state.candidate_active:
                     state.candidate_audio.extend(frame)
                     if not state.candidate_emitted:
-                        events.append(BargeInEvent(kind="candidate", timestamp_ms=timestamp_ms, vad_score=vad_score))
+                        events.append(
+                            BargeInEvent(
+                                kind="candidate",
+                                timestamp_ms=timestamp_ms,
+                                vad_score=vad_score,
+                                echo_similarity=state.last_echo_similarity,
+                                echo_state=state.last_echo_state,
+                            )
+                        )
                         state.candidate_emitted = True
                     if len(state.candidate_audio) >= self._gate2_window_bytes:
                         if not state.gate2_checked:
-                            events.append(BargeInEvent(kind="gate2_check", timestamp_ms=timestamp_ms, vad_score=vad_score))
+                            events.append(
+                                BargeInEvent(
+                                    kind="gate2_check",
+                                    timestamp_ms=timestamp_ms,
+                                    vad_score=vad_score,
+                                    echo_similarity=state.last_echo_similarity,
+                                    echo_state=state.last_echo_state,
+                                )
+                            )
                             state.gate2_checked = True
                         speech_score = self._speech_score(bytes(state.candidate_audio[-self._gate2_window_bytes :]))
                         if speech_score >= self.settings.barge_in_speech_threshold:
@@ -122,6 +180,8 @@ class BargeInEngine:
                                     timestamp_ms=timestamp_ms,
                                     vad_score=vad_score,
                                     speech_score=speech_score,
+                                    echo_similarity=state.last_echo_similarity,
+                                    echo_state=state.last_echo_state,
                                     captured_audio=captured,
                                 )
                             )
@@ -133,6 +193,8 @@ class BargeInEngine:
                                     timestamp_ms=timestamp_ms,
                                     vad_score=vad_score,
                                     speech_score=speech_score,
+                                    echo_similarity=state.last_echo_similarity,
+                                    echo_state=state.last_echo_state,
                                 )
                             )
                             state.gate2_rejected_emitted = True
@@ -141,7 +203,69 @@ class BargeInEngine:
                     self._clear_candidate(state)
                     state.positive_frames = 0
 
-            return events
+            return BargeInProcessResult(events, filtered_audio, echo_similarity, echo_state, state.reference_active)
+
+    def _filter_echo(self, state: _SessionState, audio_bytes: bytes, *, agent_speaking: bool) -> tuple[bytes, float, str]:
+        if not agent_speaking or not state.reference_buffer:
+            return audio_bytes, 0.0, "customer_speech"
+
+        mic = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32)
+        if mic.size == 0:
+            return b"", 0.0, "customer_speech"
+
+        reference_bytes = bytes(state.reference_buffer)
+        candidate = np.frombuffer(reference_bytes, dtype=np.int16).astype(np.float32)
+        if candidate.size < mic.size:
+            return audio_bytes, 0.0, "customer_speech"
+
+        max_offset_samples = min(candidate.size - mic.size, self._reference_search_bytes // 2)
+        step_samples = max(1, self._frame_bytes // 2 // 2)
+        best_similarity = -1.0
+        best_reference = None
+
+        start_offset = max(0, candidate.size - mic.size - max_offset_samples)
+        end_offset = candidate.size - mic.size
+        for offset in range(start_offset, end_offset + 1, step_samples):
+            reference = candidate[offset : offset + mic.size]
+            similarity = self._normalized_similarity(mic, reference)
+            if similarity > best_similarity:
+                best_similarity = similarity
+                best_reference = reference
+
+        if best_reference is None or best_similarity <= 0:
+            return audio_bytes, 0.0, "customer_speech"
+
+        scale = float(np.dot(mic, best_reference) / (np.dot(best_reference, best_reference) + 1e-8))
+        estimated_echo = best_reference * scale
+        residual = mic - estimated_echo
+        residual_ratio = self._rms(residual) / (self._rms(mic) + 1e-8)
+
+        if (
+            best_similarity >= self.settings.barge_in_echo_suspect_similarity_threshold and
+            residual_ratio <= self.settings.barge_in_echo_residual_ratio_threshold
+        ):
+            echo_state = "echo_suspect"
+            filtered = residual * 0.15
+        elif best_similarity >= self.settings.barge_in_echo_mixed_similarity_threshold:
+            echo_state = "mixed_speech"
+            filtered = residual
+        else:
+            echo_state = "customer_speech"
+            filtered = mic
+
+        clipped = np.clip(filtered, -32768, 32767).astype(np.int16)
+        return clipped.tobytes(), float(max(0.0, min(1.0, best_similarity))), echo_state
+
+    def _normalized_similarity(self, left: np.ndarray, right: np.ndarray) -> float:
+        denominator = float(np.linalg.norm(left) * np.linalg.norm(right)) + 1e-8
+        if denominator <= 1e-8:
+            return 0.0
+        return float(abs(np.dot(left, right)) / denominator)
+
+    def _rms(self, values: np.ndarray) -> float:
+        if values.size == 0:
+            return 0.0
+        return float(np.sqrt(np.mean(np.square(values))) + 1e-8)
 
     def _clear_candidate(self, state: _SessionState) -> None:
         state.candidate_audio.clear()

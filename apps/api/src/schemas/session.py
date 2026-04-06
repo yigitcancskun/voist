@@ -64,6 +64,17 @@ class AudioChunkEvent(BaseModel):
     payload: AudioChunkBody
 
 
+class PlaybackReferenceBody(BaseModel):
+    playback_token: str
+    timestamp_ms: int | None = None
+    data: str
+
+
+class PlaybackReferenceEvent(BaseModel):
+    event: Literal["playback.reference"]
+    payload: PlaybackReferenceBody
+
+
 class TranscriptBody(BaseModel):
     text: str
 

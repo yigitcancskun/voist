@@ -13,9 +13,29 @@ class HandoffService:
         normalized = self._normalize(transcript)
         if not normalized:
             return HandoffDecision(False, None)
-        if any(signal in normalized for signal in self._escalation_signals()):
+        if self._has_escalation_intent(normalized):
             return HandoffDecision(True, "Customer requested human escalation")
         return HandoffDecision(False, None)
+
+    def _has_escalation_intent(self, normalized: str) -> bool:
+        if any(signal in normalized for signal in self._escalation_signals()):
+            return True
+        # Partial utterance support for realtime handoff commits.
+        representative_terms = (
+            "temsilci",
+            "musteri temsilci",
+            "canli temsilci",
+            "operator",
+            "yetkili",
+            "amir",
+            "yonetici",
+            "insan",
+            "canli destek",
+        )
+        transfer_terms = ("bag", "aktar", "devret")
+        if any(term in normalized for term in representative_terms) and any(term in normalized for term in transfer_terms):
+            return True
+        return False
 
     def _escalation_signals(self) -> tuple[str, ...]:
         return (

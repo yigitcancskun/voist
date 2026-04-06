@@ -24,6 +24,7 @@ const EARLY_COMMIT_STABILITY_MS = 220;
 const NO_WORD_GROWTH_COMMIT_MS = 1500;
 const INTERRUPT_IDLE_PROMPT_MS = 2800;
 const INTERRUPT_IDLE_PROMPT_TEXT = "Evet, sizi dinliyorum.";
+const BROWSER_STT_ENABLED = false;
 const INTERRUPT_PHRASES = [
   "dur",
   "hayir",
@@ -60,6 +61,22 @@ const EARLY_COMMIT_PHRASES = [
   "baglan",
   "bağlan",
   "aktar",
+];
+const HANDOFF_FASTLANE_TERMS = [
+  "temsilci",
+  "musteri temsilci",
+  "müşteri temsilci",
+  "canli temsilci",
+  "canlı temsilci",
+  "operator",
+  "operatör",
+  "yetkili",
+  "amir",
+  "yonetici",
+  "yönetici",
+  "insan",
+  "canli destek",
+  "canlı destek",
 ];
 
 type PipelineState = {
@@ -189,9 +206,15 @@ export function LiveMonitorConsole({
   const [micState, setMicState] = useState<"idle" | "recording" | "error">("idle");
   const [micError, setMicError] = useState("");
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
+  const [chatHasOverflow, setChatHasOverflow] = useState(false);
+  const [chatHasMoreBelow, setChatHasMoreBelow] = useState(false);
+  const [chatHasMoreAbove, setChatHasMoreAbove] = useState(false);
   const socketRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const connectPromiseRef = useRef<Promise<WebSocket> | null>(null);
+  const chatScrollAreaRef = useRef<HTMLDivElement | null>(null);
+  const previousSelectedSessionIdRef = useRef<string | null>(selectedSessionId);
+  const shouldStickChatToBottomRef = useRef(true);
   const selectedSessionIdRef = useRef<string | null>(selectedSessionId);
   const partialTranscriptRef = useRef("");
   const turnStartedAtRef = useRef<number | null>(null);
@@ -218,11 +241,13 @@ export function LiveMonitorConsole({
   const invalidatedPlaybackTokensRef = useRef<Set<string>>(new Set());
   const activeBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const activeHtmlAudioRef = useRef<HTMLAudioElement | null>(null);
+  const activeReferenceTimersRef = useRef<Map<string, number[]>>(new Map());
   const localInterruptTriggeredRef = useRef(false);
   const interruptIdleTimerRef = useRef<number | null>(null);
   const stabilityCommitTimerRef = useRef<number | null>(null);
   const silenceCommitTimerRef = useRef<number | null>(null);
   const hardCommitTimerRef = useRef<number | null>(null);
+  const endpointTimerSignatureRef = useRef("");
 
   const isOnline = connectionState === "Ready";
   const liveStatusLabel = getLiveStatusLabel(micState, pipeline.stage);
@@ -236,9 +261,75 @@ export function LiveMonitorConsole({
     endpointDecisionRef.current = pipeline.endpointDecision;
   }, [pipeline.endpointDecision]);
 
+  useEffect(() => {
+    const viewport = getChatViewport();
+    if (!viewport) {
+      return;
+    }
+
+    const update = () => syncChatScrollState();
+    update();
+
+    viewport.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+
+    return () => {
+      viewport.removeEventListener("scroll", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  useEffect(() => {
+    const sessionChanged = previousSelectedSessionIdRef.current !== selectedSessionId;
+    const shouldAutoStick = shouldStickChatToBottomRef.current || sessionChanged;
+
+    const frame = window.requestAnimationFrame(() => {
+      if (shouldAutoStick) {
+        scrollChatToBottom(sessionChanged ? "auto" : "smooth");
+      }
+      syncChatScrollState();
+      previousSelectedSessionIdRef.current = selectedSessionId;
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [partialTranscript, selectedSessionId, turns]);
+
   function updatePartialTranscript(value: string) {
     partialTranscriptRef.current = value;
     setPartialTranscript(value);
+  }
+
+  function getChatViewport() {
+    return chatScrollAreaRef.current?.querySelector("[data-slot='scroll-area-viewport']") as HTMLDivElement | null;
+  }
+
+  function syncChatScrollState() {
+    const viewport = getChatViewport();
+    if (!viewport) {
+      setChatHasOverflow(false);
+      setChatHasMoreBelow(false);
+      setChatHasMoreAbove(false);
+      shouldStickChatToBottomRef.current = true;
+      return;
+    }
+
+    const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    const hasOverflow = maxScrollTop > 24;
+    const hasMoreBelow = hasOverflow && viewport.scrollTop < maxScrollTop - 16;
+    const hasMoreAbove = viewport.scrollTop > 16;
+
+    setChatHasOverflow(hasOverflow);
+    setChatHasMoreBelow(hasMoreBelow);
+    setChatHasMoreAbove(hasMoreAbove);
+    shouldStickChatToBottomRef.current = !hasMoreBelow;
+  }
+
+  function scrollChatToBottom(behavior: ScrollBehavior = "smooth") {
+    const viewport = getChatViewport();
+    if (!viewport) {
+      return;
+    }
+    viewport.scrollTo({ top: viewport.scrollHeight, behavior });
   }
 
   function sendPlaybackEvent(event: "playback.started" | "playback.finished", playbackToken: string) {
@@ -249,7 +340,58 @@ export function LiveMonitorConsole({
     socket.send(JSON.stringify({ event, payload: { playback_token: playbackToken } }));
   }
 
+  function stopPlaybackReferenceStream(playbackToken?: string | null) {
+    if (!playbackToken) {
+      for (const timers of activeReferenceTimersRef.current.values()) {
+        timers.forEach((timer) => window.clearTimeout(timer));
+      }
+      activeReferenceTimersRef.current.clear();
+      return;
+    }
+    const timers = activeReferenceTimersRef.current.get(playbackToken) ?? [];
+    timers.forEach((timer) => window.clearTimeout(timer));
+    activeReferenceTimersRef.current.delete(playbackToken);
+  }
+
+  async function startPlaybackReferenceStream(playbackToken: string, audioB64: string) {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !playbackToken || !audioB64) {
+      return;
+    }
+
+    stopPlaybackReferenceStream(playbackToken);
+    const pcm16 = await decodePlaybackReferencePcm(audioB64, audioContextRef.current);
+    if (!pcm16.length) {
+      return;
+    }
+
+    const chunkSamples = 1024;
+    const timers: number[] = [];
+    for (let offset = 0; offset < pcm16.length; offset += chunkSamples) {
+      const chunk = pcm16.slice(offset, offset + chunkSamples);
+      const timer = window.setTimeout(() => {
+        const liveSocket = socketRef.current;
+        if (!liveSocket || liveSocket.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        liveSocket.send(
+          JSON.stringify({
+            event: "playback.reference",
+            payload: {
+              playback_token: playbackToken,
+              timestamp_ms: Date.now(),
+              data: arrayBufferToBase64(chunk.buffer),
+            },
+          })
+        );
+      }, Math.round((offset / 16000) * 1000));
+      timers.push(timer);
+    }
+    activeReferenceTimersRef.current.set(playbackToken, timers);
+  }
+
   function stopActivePlayback() {
+    stopPlaybackReferenceStream();
     try {
       activeBufferSourceRef.current?.stop(0);
     } catch {}
@@ -287,16 +429,28 @@ export function LiveMonitorConsole({
       window.clearTimeout(hardCommitTimerRef.current);
       hardCommitTimerRef.current = null;
     }
+    endpointTimerSignatureRef.current = "";
   }
 
   function scheduleEndpointTimers(text: string) {
     const normalizedText = text.trim();
-    clearEndpointTimers();
     if (!normalizedText || utterancePendingRef.current) {
+      clearEndpointTimers();
       return;
     }
 
     const activeSignature = normalizeForSpeech(normalizedText);
+    if (
+      endpointTimerSignatureRef.current === activeSignature &&
+      (stabilityCommitTimerRef.current !== null ||
+        silenceCommitTimerRef.current !== null ||
+        hardCommitTimerRef.current !== null)
+    ) {
+      return;
+    }
+
+    clearEndpointTimers();
+    endpointTimerSignatureRef.current = activeSignature;
     const stabilityDelay = getStabilityCommitMs(normalizedText);
     const silenceDelay = getSilenceCommitMs(normalizedText);
     const noWordGrowthDelay = getNoWordGrowthCommitMs(normalizedText);
@@ -505,7 +659,10 @@ export function LiveMonitorConsole({
 
       if (incoming.type === "transcript.final") {
         clearInterruptIdlePrompt();
-        const text = String(incoming.payload.text ?? "").trim() || partialTranscriptRef.current.trim();
+        const text = chooseCommittedTranscript(
+          String(incoming.payload.text ?? "").trim(),
+          partialTranscriptRef.current.trim()
+        );
         const sttFinalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
         responseStartedAtRef.current = performance.now();
         firstTokenSeenRef.current = false;
@@ -541,17 +698,23 @@ export function LiveMonitorConsole({
 
       if (incoming.type === "prefix.response") {
         clearInterruptIdlePrompt();
+        stopBrowserTranscription();
         const playbackToken = String(incoming.payload.playback_token ?? "");
         if (!acceptPlaybackToken(playbackToken)) {
           return;
         }
+        const audioB64 = typeof incoming.payload.audio_b64 === "string" ? incoming.payload.audio_b64 : "";
         localInterruptTriggeredRef.current = false;
         interactionModeRef.current = "speaking";
+        if (audioB64) {
+          void startPlaybackReferenceStream(playbackToken, audioB64);
+        }
         void queueSpeechPlayback(incoming.payload, audioContextRef.current, {
           playbackToken,
           canPlay: () => !playbackToken || !invalidatedPlaybackTokensRef.current.has(playbackToken),
           onStart: () => sendPlaybackEvent("playback.started", playbackToken),
           onFinish: () => {
+            stopPlaybackReferenceStream(playbackToken);
             sendPlaybackEvent("playback.finished", playbackToken);
             if (activePlaybackTokenRef.current === playbackToken) {
               interactionModeRef.current = "processing";
@@ -617,19 +780,25 @@ export function LiveMonitorConsole({
 
       if (incoming.type === "main.response") {
         clearInterruptIdlePrompt();
+        stopBrowserTranscription();
         const playbackToken = String(incoming.payload.playback_token ?? "");
         if (!acceptPlaybackToken(playbackToken)) {
           return;
         }
         const text = String(incoming.payload.text ?? "");
+        const audioB64 = typeof incoming.payload.audio_b64 === "string" ? incoming.payload.audio_b64 : "";
         localInterruptTriggeredRef.current = false;
         const totalMs = responseStartedAtRef.current ? Math.round(performance.now() - responseStartedAtRef.current) : null;
         interactionModeRef.current = "speaking";
+        if (audioB64) {
+          void startPlaybackReferenceStream(playbackToken, audioB64);
+        }
         void queueSpeechPlayback(incoming.payload, audioContextRef.current, {
           playbackToken,
           canPlay: () => !playbackToken || !invalidatedPlaybackTokensRef.current.has(playbackToken),
           onStart: () => sendPlaybackEvent("playback.started", playbackToken),
           onFinish: () => {
+            stopPlaybackReferenceStream(playbackToken);
             sendPlaybackEvent("playback.finished", playbackToken);
             if (activePlaybackTokenRef.current !== playbackToken) {
               return;
@@ -644,7 +813,9 @@ export function LiveMonitorConsole({
               ...current,
               stage: "Listening",
             }));
-            startBrowserTranscription();
+            if (BROWSER_STT_ENABLED) {
+              startBrowserTranscription();
+            }
           },
           registerBufferSource: (source) => {
             activeBufferSourceRef.current = source;
@@ -694,26 +865,35 @@ export function LiveMonitorConsole({
           stage: "Your turn",
         }));
         scheduleInterruptIdlePrompt();
-        startBrowserTranscription();
+        if (BROWSER_STT_ENABLED) {
+          startBrowserTranscription();
+        }
         return;
       }
 
       if (incoming.type === "handoff.triggered") {
         clearInterruptIdlePrompt();
+        stopBrowserTranscription();
         const playbackToken = String(incoming.payload.playback_token ?? "");
         if (!acceptPlaybackToken(playbackToken)) {
           return;
         }
+        const audioB64 = typeof incoming.payload.audio_b64 === "string" ? incoming.payload.audio_b64 : "";
         localInterruptTriggeredRef.current = false;
-        interactionModeRef.current = "listening";
+        interactionModeRef.current = "speaking";
         utterancePendingRef.current = false;
+        if (audioB64) {
+          void startPlaybackReferenceStream(playbackToken, audioB64);
+        }
         void queueSpeechPlayback(incoming.payload, audioContextRef.current, {
           playbackToken,
           canPlay: () => !playbackToken || !invalidatedPlaybackTokensRef.current.has(playbackToken),
           onStart: () => sendPlaybackEvent("playback.started", playbackToken),
           onFinish: () => {
+            stopPlaybackReferenceStream(playbackToken);
             sendPlaybackEvent("playback.finished", playbackToken);
             resetPlaybackToken(playbackToken);
+            void finishSessionAfterHandoff();
           },
           registerBufferSource: (source) => {
             activeBufferSourceRef.current = source;
@@ -724,17 +904,23 @@ export function LiveMonitorConsole({
         });
         setPipeline((current) => ({
           ...current,
-          stage: "Playing reply",
-          endpointDecision: "Waiting",
+          stage: "Handoff",
+          endpointDecision: "Handoff",
           ttsProvider: String(incoming.payload.provider ?? current.ttsProvider),
           ttsMode: incoming.payload.audio_b64 ? "Avaz2 audio" : "Browser fallback",
         }));
-        setTurns((current) => [...current, makeTurn("HANDOFF", "handoff", String(incoming.payload.text ?? "Tamam, sizi canlı temsilciye aktarıyorum. Lütfen hatta kalın."))]);
+        setTurns((current) => [
+          ...current,
+          makeTurn("HANDOFF", "handoff", String(incoming.payload.text ?? "Tamam, sizi canlı temsilciye aktarıyorum. Lütfen hatta kalın."), {
+            phaseLabel: "Handoff",
+          }),
+        ]);
         setSessions((current) =>
           upsertSession(current, incoming.session_id, {
             state: "HANDOFF_TRIGGERED",
           })
         );
+        return;
       }
     };
   }
@@ -920,7 +1106,39 @@ export function LiveMonitorConsole({
     finalizeCurrentUtteranceWithText(stage, text);
   }
 
+  function sendSessionEnd() {
+    const currentSocket = socketRef.current;
+    const activeSessionId = selectedSessionIdRef.current;
+    if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN || !activeSessionId) {
+      return;
+    }
+    currentSocket.send(JSON.stringify({ event: "session.end" }));
+  }
+
+  async function finishSessionAfterHandoff() {
+    await stopMicrophoneCapture(false);
+    sendSessionEnd();
+    utterancePendingRef.current = false;
+    interactionModeRef.current = "listening";
+    setMicState("idle");
+    setPipeline((current) => ({
+      ...current,
+      stage: "Handoff completed",
+      endpointDecision: "Handoff",
+    }));
+    setSessions((current) =>
+      selectedSessionIdRef.current
+        ? upsertSession(current, selectedSessionIdRef.current, {
+            state: "HANDOFF_TRIGGERED",
+          })
+        : current
+    );
+  }
+
   function startBrowserTranscription() {
+    if (!BROWSER_STT_ENABLED) {
+      return;
+    }
     const Recognition = window.SpeechRecognition ?? window.webkitSpeechRecognition;
     if (!Recognition || speechRecognitionActiveRef.current || !mediaStreamRef.current) {
       return;
@@ -933,23 +1151,23 @@ export function LiveMonitorConsole({
     recognition.continuous = false;
     recognition.maxAlternatives = 1;
     recognition.onresult = (event) => {
-      let interimText = "";
-      let finalText = "";
+      let aggregateInterimText = "";
+      let aggregateFinalText = "";
 
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+      for (let index = 0; index < event.results.length; index += 1) {
         const result = event.results[index];
         const transcript = result?.[0]?.transcript?.trim() ?? "";
         if (!transcript) {
           continue;
         }
         if (result.isFinal) {
-          finalText += `${transcript} `;
+          aggregateFinalText += `${transcript} `;
         } else {
-          interimText += `${transcript} `;
+          aggregateInterimText += `${transcript} `;
         }
       }
 
-      const partialText = (finalText || interimText).trim();
+      const partialText = `${aggregateFinalText}${aggregateInterimText}`.trim();
       if (partialText) {
         const speakingMode = interactionModeRef.current === "speaking" || interactionModeRef.current === "interrupt_candidate";
         if (!turnStartedAtRef.current) {
@@ -988,6 +1206,11 @@ export function LiveMonitorConsole({
         updatePartialTranscript(partialText);
         scheduleEndpointTimers(partialText);
 
+        if (!speakingMode && !utterancePendingRef.current && shouldImmediateHandoffCommit(partialText)) {
+          commitCurrentUtterance("LLM review", partialText, "Immediate handoff intent");
+          return;
+        }
+
         if (
           !speakingMode &&
           !utterancePendingRef.current &&
@@ -1000,9 +1223,13 @@ export function LiveMonitorConsole({
         }
       }
 
-      if (finalText.trim()) {
+      if (aggregateFinalText.trim()) {
+        const committedText = chooseCommittedTranscript(
+          aggregateFinalText.trim(),
+          partialTranscriptRef.current.trim() || partialText
+        );
         if (interactionModeRef.current === "speaking" || interactionModeRef.current === "interrupt_candidate") {
-          requestPlaybackInterrupt(finalText.trim());
+          requestPlaybackInterrupt(committedText);
         }
         clearInterruptIdlePrompt();
         const sttFinalMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
@@ -1017,7 +1244,7 @@ export function LiveMonitorConsole({
           sttFinalMs,
         }));
         if (!utterancePendingRef.current) {
-          commitCurrentUtterance("LLM review", finalText.trim(), "Browser final");
+          commitCurrentUtterance("LLM review", committedText, "Browser final");
         }
       }
     };
@@ -1045,6 +1272,9 @@ export function LiveMonitorConsole({
   }
 
   function stopBrowserTranscription() {
+    if (!BROWSER_STT_ENABLED) {
+      return;
+    }
     if (!speechRecognitionRef.current) {
       return;
     }
@@ -1089,6 +1319,14 @@ export function LiveMonitorConsole({
         const currentSocket = socketRef.current;
         const activeSessionId = selectedSessionIdRef.current;
         if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN || !activeSessionId) {
+          return;
+        }
+        const speakingMode =
+          interactionModeRef.current === "speaking" || interactionModeRef.current === "interrupt_candidate";
+        if (speakingMode && !localInterruptTriggeredRef.current) {
+          // Let browser-side STT decide whether the user is truly interrupting.
+          // This prevents our own speaker playback from being streamed back into
+          // the backend barge-in engine as if it were customer speech.
           return;
         }
         const input = event.inputBuffer.getChannelData(0);
@@ -1164,7 +1402,9 @@ export function LiveMonitorConsole({
       processorRef.current = processor;
       setMicError("");
       setMicState("recording");
-      startBrowserTranscription();
+      if (BROWSER_STT_ENABLED) {
+        startBrowserTranscription();
+      }
     } catch (error) {
       setMicState("error");
       setMicError(error instanceof Error ? error.message : "Microphone access failed");
@@ -1217,11 +1457,10 @@ export function LiveMonitorConsole({
   }
 
   return (
-    <div className="rounded-[2.25rem] border border-border/70 bg-card/80 p-6 shadow-sm backdrop-blur">
+    <div className="rounded-[2.25rem] border border-border/70 bg-card/80 p-6 shadow-sm backdrop-blur sm:p-7">
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-4xl font-semibold tracking-tight text-foreground">RTC</h1>
-          <p className="mt-2 text-sm text-muted-foreground">Real-time conversation workspace for barge-in validation.</p>
+          <h1 className="text-[2rem] font-semibold tracking-tight text-foreground sm:text-[2.2rem]">RTC</h1>
         </div>
         <Button
           type="button"
@@ -1241,30 +1480,27 @@ export function LiveMonitorConsole({
         </Button>
       </div>
 
-      <div className="mt-6 rounded-[2rem] border border-border/70 bg-background/70 p-8 shadow-sm transition">
-        <div className="flex items-start gap-6">
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <h2 className="text-6xl font-semibold leading-none tracking-tight text-foreground">
+      <div className="mt-5 rounded-[2rem] border border-border/70 bg-background/70 p-6 shadow-sm transition sm:p-7">
+        <div className="flex items-start gap-5">
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <h2 className="text-[2.7rem] font-semibold leading-none tracking-tight text-foreground sm:text-[3.35rem]">
                 Interrupt the agent in real time
               </h2>
-              <p className="max-w-2xl text-base text-muted-foreground">
-                Speak over the agent. Track Gate 1, Gate 2, interrupt confirmation, STT, and reply generation from one surface.
-              </p>
             </div>
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               {micState === "recording" ? (
-                <Button className="rounded-[1.3rem] bg-destructive px-8 py-7 text-2xl font-semibold text-white hover:bg-destructive/90" onClick={() => stopMicrophoneCapture(true)}>
+                <Button className="rounded-[1.3rem] bg-destructive px-7 py-6 text-xl font-semibold text-white hover:bg-destructive/90" onClick={() => stopMicrophoneCapture(true)}>
                   <HugeiconsIcon icon={StopLossOrderIcon} data-icon="inline-start" strokeWidth={1.8} />
                   End Call
                 </Button>
               ) : (
-                <Button className="rounded-[1.3rem] px-8 py-7 text-2xl font-semibold" onClick={startSession}>
+                <Button className="rounded-[1.3rem] px-7 py-6 text-xl font-semibold" onClick={startSession}>
                   <HugeiconsIcon icon={AiVoiceIcon} data-icon="inline-start" strokeWidth={1.8} />
                   Start Call
                 </Button>
               )}
-              <Badge variant="outline" className="rounded-full border-border/70 bg-background/80 px-4 py-2 text-sm font-medium text-foreground">
+              <Badge variant="outline" className="rounded-full border-border/70 bg-background/80 px-3.5 py-1.5 text-sm font-medium text-foreground">
                 {liveStatusLabel}
                 {liveStatusLatency !== null ? ` · ${liveStatusLatency.toFixed(0)} ms` : ""}
               </Badge>
@@ -1274,148 +1510,149 @@ export function LiveMonitorConsole({
         </div>
       </div>
 
-      <div className="mt-6 grid gap-6 xl:grid-cols-[18rem_minmax(0,1.3fr)_24rem]">
-        <div className="rounded-[2rem] border border-border/70 bg-background/65 p-4">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="text-lg font-semibold text-foreground">Sessions</p>
-              <p className="text-sm text-muted-foreground">Start a new call or open an older one.</p>
-            </div>
-            <Button className="rounded-full" onClick={startSession} disabled={micState === "recording"}>
-              New Session
-            </Button>
-          </div>
+      <div className="mt-5 grid gap-5 xl:grid-cols-[minmax(0,1fr)_22rem]">
+        <div className="space-y-5">
+          <PipelineRoadmap pipeline={pipeline} />
 
-          <ScrollArea className="mt-4 h-[42rem] pr-2">
-            <div className="flex flex-col gap-3">
-              {sessions.map((session) => (
-                <button
-                  key={session.id}
-                  type="button"
-                  onClick={() => void openSession(session.id)}
-                  disabled={micState === "recording"}
-                  className={`rounded-[1.35rem] border p-4 text-left transition ${
-                    session.id === selectedSessionId
-                      ? "border-primary/40 bg-primary/10"
-                      : "border-border/70 bg-card/75 hover:border-primary/20 hover:bg-background"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="truncate text-sm font-semibold text-foreground">{formatSessionLabel(session.id)}</span>
-                    <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] uppercase tracking-[0.18em] text-foreground">
-                      {session.state}
-                    </Badge>
-                  </div>
-                  <p className="mt-2 text-xs text-muted-foreground">{formatSessionTime(session.started_at)}</p>
-                  {loadingSessionId === session.id ? (
-                    <p className="mt-2 text-xs font-medium text-primary">Loading...</p>
-                  ) : null}
-                </button>
-              ))}
-            </div>
-          </ScrollArea>
-        </div>
-
-        <div className="rounded-[2rem] border border-border/70 bg-background/65 p-6">
-          <div className="mb-4 flex items-center justify-between gap-3">
-            <div>
-              <p className="text-lg font-semibold text-foreground">Live chat</p>
-              <p className="text-sm text-muted-foreground">Real-time customer and banking agent messages.</p>
-            </div>
-            <Badge variant="outline" className="rounded-full px-4 py-2 text-sm border-emerald-300/60 bg-emerald-100/70 text-emerald-900">
-              Active
-            </Badge>
-          </div>
-
-          <ScrollArea className="h-[34rem] rounded-[1.75rem] border border-border/70 bg-card/75 px-4 py-5">
-            <div className="flex flex-col gap-4">
-              {turns.length === 0 && !partialTranscript ? (
-                <div className="flex min-h-[18rem] items-center justify-center text-center text-2xl text-muted-foreground">
-                  Messages will appear here when the live call starts.
+          <div className="grid gap-5 xl:grid-cols-[17rem_minmax(0,1fr)]">
+            <div className="rounded-[2rem] border border-border/70 bg-background/65 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-lg font-semibold text-foreground">Sessions</p>
+                  <p className="text-sm text-muted-foreground">Start a new call or open an older one.</p>
                 </div>
-              ) : null}
-
-              {turns.map((turn) => (
-                <div key={turn.id} className={`flex ${messageAlign(turn.role)}`}>
-                  <div className={`max-w-[78%] rounded-[1.6rem] px-4 py-3 shadow-sm ${bubbleTone(turn.role)}`}>
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="text-sm font-semibold">{bubbleLabel(turn.role)}</span>
-                      <div className="flex items-center gap-2">
-                        {turn.latency_ms !== null && turn.latency_ms !== undefined ? (
-                          <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
-                            {turn.latency_ms.toFixed(0)} ms
-                          </span>
-                        ) : null}
-                        {turn.phase_label ? (
-                          <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
-                            {turn.phase_label}
-                          </span>
-                        ) : null}
-                        <span className="text-[11px] uppercase tracking-[0.24em] opacity-60">{turn.route ?? "n/a"}</span>
-                      </div>
-                    </div>
-                    <p className="mt-2 whitespace-pre-wrap text-base leading-7">{turn.content}</p>
-                  </div>
-                </div>
-              ))}
-
-              {partialTranscript ? (
-                <div className="flex justify-end">
-                  <div className="max-w-[78%] rounded-[1.6rem] border border-primary/25 bg-primary/10 px-4 py-3 text-foreground shadow-sm">
-                    <div className="flex items-center gap-2 text-sm font-semibold">
-                      <HugeiconsIcon icon={AiChat02Icon} strokeWidth={1.8} />
-                      Listening
-                      {pipeline.sttPartialMs !== null ? (
-                        <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
-                          {pipeline.sttPartialMs.toFixed(0)} ms
-                        </span>
-                      ) : null}
-                    </div>
-                    <p className="mt-2 whitespace-pre-wrap text-base leading-7">{partialTranscript}</p>
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          </ScrollArea>
-        </div>
-
-        <div className="space-y-4">
-          <div className="rounded-[1.75rem] border border-border/70 bg-card/75 p-5 shadow-sm">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="text-lg font-semibold text-foreground">Live pipeline</p>
-                <p className="text-sm text-muted-foreground">WebSocket turn processing in milliseconds.</p>
+                <Button className="rounded-full" onClick={startSession} disabled={micState === "recording"}>
+                  New Session
+                </Button>
               </div>
-              <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-4 py-2 text-sm text-foreground">
-                {pipeline.stage}
-              </Badge>
+
+              <ScrollArea className="mt-4 h-[38rem] pr-2">
+                <div className="flex flex-col gap-3">
+                  {sessions.map((session) => (
+                    <button
+                      key={session.id}
+                      type="button"
+                      onClick={() => void openSession(session.id)}
+                      disabled={micState === "recording"}
+                      className={`rounded-[1.35rem] border p-4 text-left transition ${
+                        session.id === selectedSessionId
+                          ? "border-primary/40 bg-primary/10"
+                          : "border-border/70 bg-card/75 hover:border-primary/20 hover:bg-background"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="truncate text-sm font-semibold text-foreground">{formatSessionLabel(session.id)}</span>
+                        <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] uppercase tracking-[0.18em] text-foreground">
+                          {session.state}
+                        </Badge>
+                      </div>
+                      <p className="mt-2 text-xs text-muted-foreground">{formatSessionTime(session.started_at)}</p>
+                      {loadingSessionId === session.id ? (
+                        <p className="mt-2 text-xs font-medium text-primary">Loading...</p>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              </ScrollArea>
             </div>
 
-            <div className="mt-5 grid gap-3">
-              <RiskTextRow label="Endpointing" value={pipeline.endpointDecision} />
-              <RiskRow label="STT partial" value={pipeline.sttPartialMs} suffix=" ms" />
-              <RiskRow label="STT final" value={pipeline.sttFinalMs} suffix=" ms" />
-              <RiskRow label="Prefix reply" value={pipeline.prefixMs} suffix=" ms" />
-              <RiskRow label="First token" value={pipeline.firstTokenMs} suffix=" ms" />
-              <RiskRow label="Full response" value={pipeline.totalMs} suffix=" ms" />
-              <RiskRow label="Backend first token" value={pipeline.backendFirstTokenMs} suffix=" ms" />
-              <RiskRow label="Backend total" value={pipeline.backendTotalMs} suffix=" ms" />
-            </div>
+            <div className="rounded-[2rem] border border-border/70 bg-background/65 p-5">
+              <div className="mb-4 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-lg font-semibold text-foreground">Live chat</p>
+                  <p className="text-sm text-muted-foreground">
+                    Real-time customer and banking agent messages.
+                    {chatHasMoreBelow ? " Scroll down for the latest replies." : chatHasOverflow ? " You can scroll to inspect the full thread." : ""}
+                  </p>
+                </div>
+                <Badge variant="outline" className="rounded-full px-4 py-2 text-sm border-emerald-300/60 bg-emerald-100/70 text-emerald-900">
+                  Active
+                </Badge>
+              </div>
 
-            <div className="mt-4 flex flex-wrap gap-2">
-              <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-3 py-1.5 text-xs text-foreground">
-                TTS provider: {pipeline.ttsProvider}
-              </Badge>
-              <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-3 py-1.5 text-xs text-foreground">
-                Output: {pipeline.ttsMode}
-              </Badge>
-            </div>
+              <div ref={chatScrollAreaRef} className="relative">
+                <ScrollArea className="h-[31rem] rounded-[1.75rem] border border-border/70 bg-card/75 px-4 py-4">
+                  <div className="flex flex-col gap-3.5">
+                    {turns.length === 0 && !partialTranscript ? (
+                      <div className="flex min-h-[18rem] items-center justify-center text-center text-2xl text-muted-foreground">
+                        Messages will appear here when the live call starts.
+                      </div>
+                    ) : null}
 
-          <div className="mt-5 rounded-[1.25rem] border border-border/70 bg-background/70 p-4">
-            <div className="flex items-center justify-between gap-3">
-              <p className="text-sm font-semibold text-foreground">Barge-in telemetry</p>
-              <Badge variant="outline" className="rounded-full border-border/70 bg-card px-3 py-1 text-xs text-foreground">
-                {formatBargeInStage(bargeIn.stage)}
+                    {turns.map((turn) => (
+                      <div key={turn.id} className={`flex ${messageAlign(turn.role)}`}>
+                        <div className={`max-w-[78%] rounded-[1.6rem] px-4 py-3 shadow-sm ${bubbleTone(turn.role)}`}>
+                          <div className="flex items-center justify-between gap-3">
+                            <span className="text-sm font-semibold">{bubbleLabel(turn.role)}</span>
+                            <div className="flex items-center gap-2">
+                              {turn.latency_ms !== null && turn.latency_ms !== undefined ? (
+                                <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                                  {turn.latency_ms.toFixed(0)} ms
+                                </span>
+                              ) : null}
+                              {turn.phase_label ? (
+                                <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                                  {turn.phase_label}
+                                </span>
+                              ) : null}
+                              <span className="text-[11px] uppercase tracking-[0.24em] opacity-60">{turn.route ?? "n/a"}</span>
+                            </div>
+                          </div>
+                          <p className="mt-2 whitespace-pre-wrap text-[15px] leading-6">{turn.content}</p>
+                        </div>
+                      </div>
+                    ))}
+
+                    {partialTranscript ? (
+                      <div className="flex justify-end">
+                        <div className="max-w-[78%] rounded-[1.6rem] border border-primary/25 bg-primary/10 px-4 py-3 text-foreground shadow-sm">
+                          <div className="flex items-center gap-2 text-sm font-semibold">
+                            <HugeiconsIcon icon={AiChat02Icon} strokeWidth={1.8} />
+                            Listening
+                            {pipeline.sttPartialMs !== null ? (
+                              <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                                {pipeline.sttPartialMs.toFixed(0)} ms
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="mt-2 whitespace-pre-wrap text-[15px] leading-6">{partialTranscript}</p>
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                </ScrollArea>
+
+                {chatHasMoreAbove ? (
+                  <div className="pointer-events-none absolute inset-x-5 top-3 h-10 rounded-t-[1.25rem] bg-gradient-to-b from-background/95 via-background/50 to-transparent" />
+                ) : null}
+
+                {chatHasMoreBelow ? (
+                  <>
+                    <div className="pointer-events-none absolute inset-x-5 bottom-3 h-16 rounded-b-[1.25rem] bg-gradient-to-t from-background via-background/85 to-transparent" />
+                    <div className="pointer-events-none absolute inset-x-0 bottom-6 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => scrollChatToBottom()}
+                        className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-primary/20 bg-background/95 px-4 py-2 text-sm font-medium text-foreground shadow-lg shadow-primary/10 transition hover:border-primary/35 hover:text-primary"
+                      >
+                        <span className="text-base leading-none animate-bounce">↓</span>
+                        Latest messages below
+                      </button>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-3.5">
+          <div className="rounded-[1.75rem] border border-border/70 bg-card/75 p-4 shadow-sm">
+            <div className="rounded-[1.25rem] border border-border/70 bg-background/70 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm font-semibold text-foreground">Barge-in telemetry</p>
+                <Badge variant="outline" className="rounded-full border-border/70 bg-card px-3 py-1 text-xs text-foreground">
+                  {formatBargeInStage(bargeIn.stage)}
                 </Badge>
               </div>
               <div className="mt-3 grid gap-3">
@@ -1423,26 +1660,26 @@ export function LiveMonitorConsole({
                 <RiskRow label="Gate 2 rejects" value={bargeIn.rejectCount} />
                 <RiskRow label="Interrupt confirms" value={bargeIn.interruptCount} />
                 <RiskRow label="Last VAD score" value={bargeIn.lastVadScore} />
-              <RiskRow label="Last speech score" value={bargeIn.lastSpeechScore} />
+                <RiskRow label="Last speech score" value={bargeIn.lastSpeechScore} />
+              </div>
             </div>
-          </div>
 
-          <div className="mt-5 rounded-[1.25rem] border border-border/70 bg-background/70 p-4">
-            <div className="flex items-center justify-between gap-3">
-              <p className="text-sm font-semibold text-foreground">Audio processing</p>
-              <Badge variant="outline" className="rounded-full border-border/70 bg-card px-3 py-1 text-xs text-foreground">
-                {micState === "recording" ? "Active" : "Idle"}
-              </Badge>
+            <div className="mt-5 rounded-[1.25rem] border border-border/70 bg-background/70 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <p className="text-sm font-semibold text-foreground">Audio processing</p>
+                <Badge variant="outline" className="rounded-full border-border/70 bg-card px-3 py-1 text-xs text-foreground">
+                  {micState === "recording" ? "Active" : "Idle"}
+                </Badge>
+              </div>
+              <div className="mt-3 grid gap-3">
+                <RiskTextRow label="AEC" value={formatToggleValue(audioProcessing.echoCancellation)} />
+                <RiskTextRow label="AEC mode" value={audioProcessing.echoCancellationMode ?? "Unavailable"} />
+                <RiskTextRow label="Noise suppression" value={formatToggleValue(audioProcessing.noiseSuppression)} />
+                <RiskTextRow label="Auto gain control" value={formatToggleValue(audioProcessing.autoGainControl)} />
+                <RiskTextRow label="Sample rate" value={audioProcessing.sampleRate === null ? "Waiting" : `${audioProcessing.sampleRate} Hz`} />
+                <RiskTextRow label="Channels" value={audioProcessing.channelCount === null ? "Waiting" : String(audioProcessing.channelCount)} />
+              </div>
             </div>
-            <div className="mt-3 grid gap-3">
-              <RiskTextRow label="AEC" value={formatToggleValue(audioProcessing.echoCancellation)} />
-              <RiskTextRow label="AEC mode" value={audioProcessing.echoCancellationMode ?? "Unavailable"} />
-              <RiskTextRow label="Noise suppression" value={formatToggleValue(audioProcessing.noiseSuppression)} />
-              <RiskTextRow label="Auto gain control" value={formatToggleValue(audioProcessing.autoGainControl)} />
-              <RiskTextRow label="Sample rate" value={audioProcessing.sampleRate === null ? "Waiting" : `${audioProcessing.sampleRate} Hz`} />
-              <RiskTextRow label="Channels" value={audioProcessing.channelCount === null ? "Waiting" : String(audioProcessing.channelCount)} />
-            </div>
-          </div>
           </div>
         </div>
       </div>
@@ -1636,6 +1873,9 @@ function getLiveStatusLabel(micState: "idle" | "recording" | "error", stage: str
   if (stage === "Playing reply") {
     return "Playing TTS reply";
   }
+  if (stage === "Handoff" || stage === "Handoff completed") {
+    return "Handoff";
+  }
   if (stage === "Listening") {
     return "Listening to customer";
   }
@@ -1671,16 +1911,16 @@ async function applyPreferredTrackConstraints(track: MediaStreamTrack) {
   }
   const capabilities = typeof track.getCapabilities === "function" ? track.getCapabilities() : {};
   const supportedModes = "echoCancellationMode" in capabilities ? (capabilities as Record<string, unknown>).echoCancellationMode : undefined;
-  const remoteOnlySupported = Array.isArray(supportedModes) && supportedModes.includes("remote-only");
+  const allSupported = Array.isArray(supportedModes) && supportedModes.includes("all");
 
   try {
-    if (remoteOnlySupported) {
+    if (allSupported) {
       await track.applyConstraints({
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
         // @ts-expect-error experimental browser field
-        echoCancellationMode: "remote-only",
+        echoCancellationMode: "all",
       });
       return;
     }
@@ -1739,6 +1979,16 @@ function shouldEarlyCommitTranscript(text: string) {
   }
   const words = normalized.split(" ").filter(Boolean);
   return words.length > 0 && words.length <= 3 && normalized.length >= 6;
+}
+
+function shouldImmediateHandoffCommit(text: string) {
+  const normalized = normalizeForSpeech(text);
+  if (!normalized) {
+    return false;
+  }
+  const hasRepresentative = HANDOFF_FASTLANE_TERMS.some((term) => normalized.includes(term));
+  const hasTransferVerb = normalized.includes("bag") || normalized.includes("aktar") || normalized.includes("devret");
+  return hasRepresentative && hasTransferVerb;
 }
 
 function getSilenceCommitMs(text: string) {
@@ -1807,6 +2057,43 @@ function getNoWordGrowthCommitLabel(text: string) {
   return shouldEarlyCommitTranscript(text) ? "Intent + no new words" : "No new words commit";
 }
 
+function chooseCommittedTranscript(finalText: string, fallbackPartialText: string) {
+  const normalizedFinal = normalizeForSpeech(finalText);
+  const normalizedFallback = normalizeForSpeech(fallbackPartialText);
+
+  if (!normalizedFinal) {
+    return fallbackPartialText.trim();
+  }
+  if (!normalizedFallback || normalizedFinal === normalizedFallback) {
+    return finalText.trim();
+  }
+
+  const finalWords = normalizedFinal.split(" ").filter(Boolean);
+  const fallbackWords = normalizedFallback.split(" ").filter(Boolean);
+  const finalIsShorterPrefix =
+    fallbackWords.length > finalWords.length &&
+    (normalizedFallback.startsWith(normalizedFinal) || normalizedFallback.includes(normalizedFinal));
+  const wordGap = fallbackWords.length - finalWords.length;
+
+  const finalLooksTruncated =
+    (fallbackWords.length >= finalWords.length + 2 &&
+      (normalizedFallback.includes(normalizedFinal) || normalizedFinal.includes(normalizedFallback))) ||
+    (finalIsShorterPrefix && wordGap >= 1);
+
+  const fallbackContainsIntentTerms =
+    HANDOFF_FASTLANE_TERMS.some((term) => normalizedFallback.includes(term)) &&
+    !HANDOFF_FASTLANE_TERMS.some((term) => normalizedFinal.includes(term));
+
+  const finalLooksSuspiciouslyShort =
+    finalWords.length <= 2 &&
+    fallbackWords.length >= 4 &&
+    (normalizedFallback.includes(normalizedFinal) || normalizedFinal.includes(normalizedFallback));
+
+  return finalLooksTruncated || fallbackContainsIntentTerms || finalLooksSuspiciouslyShort
+    ? fallbackPartialText.trim()
+    : finalText.trim();
+}
+
 function didWordGrowthOccur(previous: string, current: string) {
   if (!current) {
     return false;
@@ -1850,6 +2137,119 @@ function RiskTextRow({ label, value }: { label: string; value: string }) {
   );
 }
 
+function PipelineRoadmap({ pipeline }: { pipeline: PipelineState }) {
+  const steps = getPipelineRoadmapSteps(pipeline);
+
+  return (
+    <div className="rounded-[1.75rem] border border-border/70 bg-background/65 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-base font-semibold text-foreground">Live pipeline</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] text-foreground">
+            {pipeline.stage}
+          </Badge>
+          <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] text-foreground">
+            {pipeline.endpointDecision}
+          </Badge>
+        </div>
+      </div>
+
+      <div className="mt-4 overflow-x-auto pb-1">
+        <div className="flex min-w-[46rem] items-start gap-0">
+          {steps.map((step, index) => (
+            <div key={step.label} className="flex min-w-0 flex-1 items-start">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center">
+                  <div
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full border text-xs font-semibold transition ${
+                      step.state === "active"
+                        ? "border-primary/60 bg-primary text-primary-foreground shadow-md shadow-primary/20"
+                        : step.state === "complete"
+                          ? "border-emerald-300/70 bg-emerald-100 text-emerald-900"
+                          : "border-border/70 bg-background text-muted-foreground"
+                    }`}
+                  >
+                    {index + 1}
+                  </div>
+                  {index < steps.length - 1 ? (
+                    <div className="relative mx-2.5 h-px flex-1 overflow-hidden">
+                      <div
+                        className={`absolute inset-x-0 top-0 border-t-2 border-dotted ${
+                          step.state === "complete" ? "border-emerald-400/80" : "border-border/80"
+                        }`}
+                      />
+                      {step.state === "active" ? (
+                        <div className="pipeline-roadmap-glow absolute inset-y-[-3px] left-0 w-16 rounded-full bg-gradient-to-r from-transparent via-primary/45 to-transparent" />
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="mt-2 pr-3">
+                  <div className="flex items-center gap-2">
+                    <p className="text-xs font-semibold uppercase text-foreground">{step.label}</p>
+                    {step.state === "active" ? <span className="h-1.5 w-1.5 rounded-full bg-primary pipeline-roadmap-pulse" /> : null}
+                  </div>
+                  <div className="mt-1 inline-flex rounded-full border border-border/70 bg-card/80 px-2.5 py-0.5 text-[11px] font-medium text-foreground">
+                    {step.metric}
+                  </div>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function getPipelineRoadmapSteps(pipeline: PipelineState) {
+  const currentIndex = getPipelineStageIndex(pipeline.stage);
+
+  return [
+    {
+      label: "Listen",
+      metric: pipeline.sttPartialMs === null ? "Waiting" : `${pipeline.sttPartialMs.toFixed(0)} ms partial`,
+    },
+    {
+      label: "Finalize",
+      metric: pipeline.sttFinalMs === null ? pipeline.endpointDecision : `${pipeline.sttFinalMs.toFixed(0)} ms final`,
+    },
+    {
+      label: "Review",
+      metric: pipeline.firstTokenMs !== null
+        ? `${pipeline.firstTokenMs.toFixed(0)} ms first token`
+        : pipeline.prefixMs !== null
+          ? `${pipeline.prefixMs.toFixed(0)} ms prefix`
+          : "Waiting",
+    },
+    {
+      label: "Reply",
+      metric: pipeline.totalMs === null ? "Waiting" : `${pipeline.totalMs.toFixed(0)} ms total`,
+    },
+  ].map((step, index) => ({
+    ...step,
+    state: index < currentIndex ? "complete" : index === currentIndex ? "active" : "upcoming",
+  }));
+}
+
+function getPipelineStageIndex(stage: string) {
+  if (stage === "Idle" || stage === "Listening" || stage === "Your turn") {
+    return 0;
+  }
+  if (stage === "Voice transcribing") {
+    return 1;
+  }
+  if (stage === "LLM review" || stage === "Generating answer") {
+    return 2;
+  }
+  if (stage === "Playing reply") {
+    return 3;
+  }
+  return 0;
+}
+
 function downsampleBuffer(buffer: Float32Array, inputSampleRate: number, outputSampleRate: number) {
   if (outputSampleRate >= inputSampleRate) {
     return buffer;
@@ -1888,6 +2288,31 @@ function floatTo16BitPCM(buffer: Float32Array) {
   return output;
 }
 
+async function decodePlaybackReferencePcm(audioB64: string, audioContext: AudioContext | null) {
+  if (typeof window === "undefined" || !audioB64) {
+    return new Int16Array();
+  }
+
+  const binary = atob(audioB64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+
+  const context = audioContext ?? new AudioContext();
+  const shouldClose = audioContext === null;
+  try {
+    await context.resume();
+    const audioBuffer = await context.decodeAudioData(bytes.buffer.slice(0));
+    const channelData = audioBuffer.getChannelData(0);
+    return floatTo16BitPCM(downsampleBuffer(channelData, audioBuffer.sampleRate, 16000));
+  } finally {
+    if (shouldClose) {
+      await context.close();
+    }
+  }
+}
+
 function arrayBufferToBase64(buffer: ArrayBuffer) {
   let binary = "";
   const bytes = new Uint8Array(buffer);
@@ -1921,30 +2346,35 @@ async function playBase64Audio(
   for (let index = 0; index < binary.length; index += 1) {
     bytes[index] = binary.charCodeAt(index);
   }
-  if (audioContext && audioContext.state !== "closed") {
-    await audioContext.resume();
-    const audioBuffer = await audioContext.decodeAudioData(bytes.buffer.slice(0));
-    const source = audioContext.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(audioContext.destination);
-    registerBufferSource(source);
-    await new Promise<void>((resolve) => {
-      source.onended = () => resolve();
-      source.start(0);
-    });
-    registerBufferSource(null);
-    return;
-  }
   const blob = new Blob([bytes], { type: contentType });
   const url = URL.createObjectURL(blob);
   try {
     const audio = new Audio(url);
+    audio.preload = "auto";
+    audio.volume = 1;
+    audio.setAttribute("playsinline", "true");
     registerHtmlAudio(audio);
     await audio.play();
     await new Promise<void>((resolve) => {
       audio.onended = () => resolve();
       audio.onerror = () => resolve();
     });
+    return;
+  } catch {
+    if (audioContext && audioContext.state !== "closed") {
+      await audioContext.resume();
+      const audioBuffer = await audioContext.decodeAudioData(bytes.buffer.slice(0));
+      const source = audioContext.createBufferSource();
+      source.buffer = audioBuffer;
+      source.connect(audioContext.destination);
+      registerBufferSource(source);
+      await new Promise<void>((resolve) => {
+        source.onended = () => resolve();
+        source.start(0);
+      });
+      registerBufferSource(null);
+      return;
+    }
   } finally {
     registerHtmlAudio(null);
     URL.revokeObjectURL(url);

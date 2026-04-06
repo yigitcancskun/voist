@@ -74,4 +74,13 @@ class ProviderSTTAdapter:
                     value = data.get(key)
                     if isinstance(value, str) and value.strip():
                         return value.strip()
+                segments = data.get("segments")
+                if isinstance(segments, list):
+                    texts = [
+                        segment.get("text", "").strip()
+                        for segment in segments
+                        if isinstance(segment, dict) and isinstance(segment.get("text"), str) and segment.get("text", "").strip()
+                    ]
+                    if texts:
+                        return " ".join(texts)
         return ""

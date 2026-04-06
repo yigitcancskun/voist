@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     barge_in_negative_frames_required: int = 8
     barge_in_gate2_window_ms: int = 360
     barge_in_speech_threshold: float = 0.72
+    barge_in_reference_buffer_ms: int = 1200
+    barge_in_reference_search_ms: int = 420
+    barge_in_echo_mixed_similarity_threshold: float = 0.58
+    barge_in_echo_suspect_similarity_threshold: float = 0.82
+    barge_in_echo_residual_ratio_threshold: float = 0.45
 
     rag_context_limit: int = 4
 

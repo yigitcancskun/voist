@@ -20,6 +20,7 @@ from src.services.vector_store import VectorStoreService
 
 EventPublisher = Callable[[OutboundEvent], Awaitable[None]]
 logger = logging.getLogger(__name__)
+RETRIEVAL_BUDGET_SECONDS = 0.45
 
 def build_tts_payload(utterance) -> dict[str, str]:
     payload: dict[str, str] = {
@@ -52,6 +53,28 @@ class SessionOrchestrator:
         self._active_response_tokens: dict[str, str] = {}
         self._playing_response_tokens: dict[str, str] = {}
 
+    async def _index_turn_safe(
+        self,
+        *,
+        session_id: str,
+        turn_id: int,
+        role: str,
+        route: str | None,
+        text: str,
+        created_at: str,
+    ) -> None:
+        try:
+            await self.vector_store.index_turn(
+                session_id=session_id,
+                turn_id=turn_id,
+                role=role,
+                route=route,
+                text=text,
+                created_at=created_at,
+            )
+        except Exception:
+            logger.exception("vector_store.index_turn_failed session_id=%s turn_id=%s", session_id, turn_id)
+
     async def handle_transcript_final(
         self,
         db: AsyncSession,
@@ -76,14 +99,14 @@ class SessionOrchestrator:
         )
         db.add(user_turn)
         await db.flush()
-        await self.vector_store.index_turn(
+        asyncio.create_task(self._index_turn_safe(
             session_id=session.id,
             turn_id=user_turn.id,
             role=TurnRole.USER.value,
             route="stt",
             text=transcript,
             created_at=user_turn.created_at.isoformat() if user_turn.created_at else "",
-        )
+        ))
         decision = self.handoff_service.evaluate(transcript)
         if decision.triggered:
             await self._trigger_handoff(db, session, decision.reason or "handoff", publish)
@@ -146,33 +169,6 @@ class SessionOrchestrator:
         prefix_turn = CallTurn(session_id=session.id, role=TurnRole.PREFIX, content=utterance.text, route="prefix")
         db.add(prefix_turn)
         await db.flush()
-        try:
-            await self.audio_storage.persist_wav(
-                db,
-                session.id,
-                "prefix_tts",
-                utterance.audio_bytes,
-                turn_id=prefix_turn.id,
-                mime_type=utterance.content_type or "audio/wav",
-            )
-        except Exception:
-            logger.exception("audio_storage.prefix_failed call_id=%s", session.id)
-        await self.vector_store.index_turn(
-            session_id=session.id,
-            turn_id=prefix_turn.id,
-            role=TurnRole.PREFIX.value,
-            route="prefix",
-            text=utterance.text,
-            created_at=prefix_turn.created_at.isoformat() if prefix_turn.created_at else "",
-        )
-        db.add(
-            SystemEvent(
-                session_id=session.id,
-                event_type=EventType.LATENCY,
-                payload={"route": "prefix"},
-                latency_ms=latency_ms,
-            )
-        )
         await publish(
             OutboundEvent(
                 type="prefix.response",
@@ -187,6 +183,33 @@ class SessionOrchestrator:
                 },
             )
         )
+        try:
+            await self.audio_storage.persist_wav(
+                db,
+                session.id,
+                "prefix_tts",
+                utterance.audio_bytes,
+                turn_id=prefix_turn.id,
+                mime_type=utterance.content_type or "audio/wav",
+            )
+        except Exception:
+            logger.exception("audio_storage.prefix_failed call_id=%s", session.id)
+        asyncio.create_task(self._index_turn_safe(
+            session_id=session.id,
+            turn_id=prefix_turn.id,
+            role=TurnRole.PREFIX.value,
+            route="prefix",
+            text=utterance.text,
+            created_at=prefix_turn.created_at.isoformat() if prefix_turn.created_at else "",
+        ))
+        db.add(
+            SystemEvent(
+                session_id=session.id,
+                event_type=EventType.LATENCY,
+                payload={"route": "prefix"},
+                latency_ms=latency_ms,
+            )
+        )
 
     async def _run_main_route(
         self,
@@ -199,7 +222,11 @@ class SessionOrchestrator:
         self._active_main_tasks[session.id] = asyncio.current_task()  # type: ignore[assignment]
         started = time.perf_counter()
         try:
-            context = await self.retrieval_service.fetch_context(transcript)
+            async with asyncio.timeout(RETRIEVAL_BUDGET_SECONDS):
+                context = await self.retrieval_service.fetch_context(transcript)
+        except TimeoutError:
+            logger.warning("retrieval.fetch_context_timeout call_id=%s budget_s=%.2f", session.id, RETRIEVAL_BUDGET_SECONDS)
+            context = type("FallbackRetrievalContext", (), {"to_prompt": lambda self: "Ek baglam yok."})()
         except Exception:
             logger.exception("retrieval.fetch_context_failed call_id=%s", session.id)
             context = type("FallbackRetrievalContext", (), {"to_prompt": lambda self: "Ek baglam yok."})()
@@ -239,33 +266,6 @@ class SessionOrchestrator:
         assistant_turn = CallTurn(session_id=session.id, role=TurnRole.ASSISTANT, content=utterance.text, route="main")
         db.add(assistant_turn)
         await db.flush()
-        try:
-            await self.audio_storage.persist_wav(
-                db,
-                session.id,
-                "agent_tts",
-                utterance.audio_bytes,
-                turn_id=assistant_turn.id,
-                mime_type=utterance.content_type or "audio/wav",
-            )
-        except Exception:
-            logger.exception("audio_storage.main_failed call_id=%s", session.id)
-        await self.vector_store.index_turn(
-            session_id=session.id,
-            turn_id=assistant_turn.id,
-            role=TurnRole.ASSISTANT.value,
-            route="main",
-            text=utterance.text,
-            created_at=assistant_turn.created_at.isoformat() if assistant_turn.created_at else "",
-        )
-        db.add(
-            SystemEvent(
-                session_id=session.id,
-                event_type=EventType.TOKEN,
-                payload={"route": "main", "response": response_text, "total_latency_ms": total_latency_ms},
-                latency_ms=first_token_ms,
-            )
-        )
         await publish(
             OutboundEvent(
                 type="main.response",
@@ -279,6 +279,33 @@ class SessionOrchestrator:
                     "playback_token": playback_token,
                     **build_tts_payload(utterance),
                 },
+            )
+        )
+        try:
+            await self.audio_storage.persist_wav(
+                db,
+                session.id,
+                "agent_tts",
+                utterance.audio_bytes,
+                turn_id=assistant_turn.id,
+                mime_type=utterance.content_type or "audio/wav",
+            )
+        except Exception:
+            logger.exception("audio_storage.main_failed call_id=%s", session.id)
+        asyncio.create_task(self._index_turn_safe(
+            session_id=session.id,
+            turn_id=assistant_turn.id,
+            role=TurnRole.ASSISTANT.value,
+            route="main",
+            text=utterance.text,
+            created_at=assistant_turn.created_at.isoformat() if assistant_turn.created_at else "",
+        ))
+        db.add(
+            SystemEvent(
+                session_id=session.id,
+                event_type=EventType.TOKEN,
+                payload={"route": "main", "response": response_text, "total_latency_ms": total_latency_ms},
+                latency_ms=first_token_ms,
             )
         )
         self._active_main_tasks.pop(session.id, None)
@@ -309,20 +336,6 @@ class SessionOrchestrator:
             handoff_turn
         )
         await db.flush()
-        try:
-            await self.audio_storage.persist_wav(
-                db,
-                session.id,
-                "handoff_tts",
-                utterance.audio_bytes,
-                turn_id=handoff_turn.id,
-                mime_type=utterance.content_type or "audio/wav",
-            )
-        except Exception:
-            logger.exception("audio_storage.handoff_failed call_id=%s", session.id)
-        db.add(
-            SystemEvent(session_id=session.id, event_type=EventType.HANDOFF, payload={"reason": reason})
-        )
         await publish(
             OutboundEvent(
                 type="handoff.triggered",
@@ -336,6 +349,20 @@ class SessionOrchestrator:
                     **build_tts_payload(utterance),
                 },
             )
+        )
+        try:
+            await self.audio_storage.persist_wav(
+                db,
+                session.id,
+                "handoff_tts",
+                utterance.audio_bytes,
+                turn_id=handoff_turn.id,
+                mime_type=utterance.content_type or "audio/wav",
+            )
+        except Exception:
+            logger.exception("audio_storage.handoff_failed call_id=%s", session.id)
+        db.add(
+            SystemEvent(session_id=session.id, event_type=EventType.HANDOFF, payload={"reason": reason})
         )
 
     def cancel_main_route(self, session_id: str) -> None:
