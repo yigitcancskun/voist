@@ -18,6 +18,7 @@ async def lifespan(app: FastAPI):
     await init_db(container.engine)
     await container.vector_store.ensure_ready()
     yield
+    await container.rtc_service.close_all()
     await container.engine.dispose()
 
 

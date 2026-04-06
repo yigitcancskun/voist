@@ -4,6 +4,7 @@ from datetime import datetime, UTC
 import pytest
 
 from src.models.call import CallSession
+from src.core.config import Settings
 from src.schemas.session import OutboundEvent
 from src.services.handoff import HandoffService
 from src.services.session_orchestrator import SessionOrchestrator
@@ -44,13 +45,18 @@ class FakeVectorStore:
         return None
 
 
+class FakeToxicityClassifier:
+    def classify(self, text: str):
+        return None
+
+
 @pytest.mark.asyncio
 async def test_orchestrator_emits_prefix_and_main_tokens():
     orchestrator = SessionOrchestrator(
         llm_service=FakeLLMService(),
         retrieval_service=FakeRetrievalService(),
         tts_service=TTSSimulator(),
-        handoff_service=HandoffService(),
+        handoff_service=HandoffService(Settings(), toxicity_classifier=FakeToxicityClassifier()),
         audio_storage=FakeAudioStorage(),
         vector_store=FakeVectorStore(),
     )
@@ -96,7 +102,7 @@ async def test_orchestrator_returns_main_response_when_llm_stream_fails():
         llm_service=FailingLLMService(),
         retrieval_service=FakeRetrievalService(),
         tts_service=TTSSimulator(),
-        handoff_service=HandoffService(),
+        handoff_service=HandoffService(Settings(), toxicity_classifier=FakeToxicityClassifier()),
         audio_storage=FakeAudioStorage(),
         vector_store=FakeVectorStore(),
     )

@@ -29,3 +29,14 @@ export type SocketEvent = {
   session_id: string;
   payload: Record<string, unknown>;
 };
+
+export type RTCSessionDescriptionPayload = {
+  sdp: string;
+  type: string;
+};
+
+export type RTCIceCandidatePayload = {
+  candidate: string | null;
+  sdpMid: string | null;
+  sdpMLineIndex: number | null;
+};

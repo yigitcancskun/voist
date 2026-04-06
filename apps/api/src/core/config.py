@@ -58,11 +58,12 @@ class Settings(BaseSettings):
     barge_in_negative_frames_required: int = 8
     barge_in_gate2_window_ms: int = 360
     barge_in_speech_threshold: float = 0.72
-    barge_in_reference_buffer_ms: int = 1200
-    barge_in_reference_search_ms: int = 420
-    barge_in_echo_mixed_similarity_threshold: float = 0.58
-    barge_in_echo_suspect_similarity_threshold: float = 0.82
-    barge_in_echo_residual_ratio_threshold: float = 0.45
+    rtc_enabled: bool = True
+    toxicity_model_id: str = "cagrigungor/turkishtoxic-classifier"
+    toxicity_onnx_path: str = str(REPO_ROOT / "data" / "models" / "turkishtoxic-classifier.onnx")
+    toxicity_max_length: int = 256
+    toxicity_trigger_score: float = 0.85
+    toxicity_intent_severity_multiplier: float = 3.0
 
     rag_context_limit: int = 4
 

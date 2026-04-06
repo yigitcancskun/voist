@@ -25,11 +25,21 @@ RETRIEVAL_BUDGET_SECONDS = 0.45
 def build_tts_payload(utterance) -> dict[str, str]:
     payload: dict[str, str] = {
         "provider": utterance.provider,
+        "delivery": "inline",
     }
     if utterance.audio_bytes:
         payload["audio_b64"] = base64.b64encode(utterance.audio_bytes).decode("ascii")
     if utterance.content_type:
         payload["content_type"] = utterance.content_type
+    return payload
+
+
+def _serialize_tts_payload(utterance, delivered_via_webrtc: bool) -> dict[str, str]:
+    payload = build_tts_payload(utterance)
+    if delivered_via_webrtc:
+        payload["delivery"] = "webrtc"
+    elif not utterance.audio_bytes:
+        payload["delivery"] = "none"
     return payload
 
 
@@ -49,6 +59,7 @@ class SessionOrchestrator:
         self.handoff_service = handoff_service
         self.audio_storage = audio_storage
         self.vector_store = vector_store
+        self.rtc_service = None
         self._active_main_tasks: dict[str, asyncio.Task[None]] = {}
         self._active_response_tokens: dict[str, str] = {}
         self._playing_response_tokens: dict[str, str] = {}
@@ -163,6 +174,14 @@ class SessionOrchestrator:
         utterance = await self.tts_service.synthesize(phrase, route="prefix")
         if not self.is_token_active(session.id, playback_token):
             return
+        delivered_via_webrtc = False
+        if self.rtc_service is not None:
+            delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
+                session.id,
+                playback_token,
+                utterance,
+                publish,
+            )
         latency_ms = (time.perf_counter() - started) * 1000
         session.avg_prefix_latency_ms = latency_ms
         logger.info("relay.prefix_done call_id=%s latency_ms=%.2f", session.id, latency_ms)
@@ -179,7 +198,7 @@ class SessionOrchestrator:
                     "role": TurnRole.PREFIX.value,
                     "route": "prefix",
                     "playback_token": playback_token,
-                    **build_tts_payload(utterance),
+                    **_serialize_tts_payload(utterance, delivered_via_webrtc),
                 },
             )
         )
@@ -260,6 +279,14 @@ class SessionOrchestrator:
         utterance = await self.tts_service.synthesize(response_text, route="main")
         if not self.is_token_active(session.id, playback_token):
             return
+        delivered_via_webrtc = False
+        if self.rtc_service is not None:
+            delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
+                session.id,
+                playback_token,
+                utterance,
+                publish,
+            )
         total_latency_ms = (time.perf_counter() - started) * 1000
         session.total_latency_ms = total_latency_ms
         logger.info("relay.main_done call_id=%s total_latency_ms=%.2f", session.id, total_latency_ms)
@@ -277,7 +304,7 @@ class SessionOrchestrator:
                     "role": TurnRole.ASSISTANT.value,
                     "route": "main",
                     "playback_token": playback_token,
-                    **build_tts_payload(utterance),
+                    **_serialize_tts_payload(utterance, delivered_via_webrtc),
                 },
             )
         )
@@ -326,6 +353,14 @@ class SessionOrchestrator:
         utterance = await self.tts_service.synthesize(handoff_text, route="handoff")
         if not self.is_token_active(session.id, playback_token):
             return
+        delivered_via_webrtc = False
+        if self.rtc_service is not None:
+            delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
+                session.id,
+                playback_token,
+                utterance,
+                publish,
+            )
         handoff_turn = CallTurn(
             session_id=session.id,
             role=TurnRole.HANDOFF,
@@ -346,7 +381,7 @@ class SessionOrchestrator:
                     "role": TurnRole.HANDOFF.value,
                     "route": "handoff",
                     "playback_token": playback_token,
-                    **build_tts_payload(utterance),
+                    **_serialize_tts_payload(utterance, delivered_via_webrtc),
                 },
             )
         )

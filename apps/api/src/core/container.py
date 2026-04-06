@@ -8,7 +8,9 @@ from src.services.audio_storage import AudioStorageService
 from src.services.barge_in import BargeInEngine
 from src.services.handoff import HandoffService
 from src.services.llm import LLMService
+from src.services.live_session import LiveSessionService
 from src.services.retrieval import RetrievalService
+from src.services.rtc import RTCService
 from src.services.session_orchestrator import SessionOrchestrator
 from src.services.stt import ProviderSTTAdapter, PassthroughSTTAdapter
 from src.services.tts import ProviderTTSService, TTSSimulator
@@ -29,6 +31,8 @@ class ServiceContainer:
     handoff_service: HandoffService
     barge_in: BargeInEngine
     orchestrator: SessionOrchestrator
+    live_session: LiveSessionService
+    rtc_service: RTCService
 
 
 def build_container(settings: Settings) -> ServiceContainer:
@@ -40,7 +44,7 @@ def build_container(settings: Settings) -> ServiceContainer:
     audio_storage = AudioStorageService(settings)
     vector_store = VectorStoreService(settings)
     retrieval_service = RetrievalService(settings, vector_store)
-    handoff_service = HandoffService()
+    handoff_service = HandoffService(settings)
     barge_in = BargeInEngine(settings)
     orchestrator = SessionOrchestrator(
         llm_service,
@@ -50,7 +54,7 @@ def build_container(settings: Settings) -> ServiceContainer:
         audio_storage,
         vector_store,
     )
-    return ServiceContainer(
+    container = ServiceContainer(
         settings=settings,
         engine=engine,
         session_factory=session_factory,
@@ -63,4 +67,10 @@ def build_container(settings: Settings) -> ServiceContainer:
         handoff_service=handoff_service,
         barge_in=barge_in,
         orchestrator=orchestrator,
+        live_session=None,  # type: ignore[arg-type]
+        rtc_service=None,  # type: ignore[arg-type]
     )
+    container.live_session = LiveSessionService(container)
+    container.rtc_service = RTCService(container)
+    container.orchestrator.rtc_service = container.rtc_service
+    return container

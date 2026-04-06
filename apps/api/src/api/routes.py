@@ -7,10 +7,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.api.deps import get_container, get_db
+from src.api.live_events import broadcast_event
 from src.core.container import ServiceContainer
 from src.models.audio import AudioAsset
 from src.models.call import CallSession
-from src.schemas.session import SessionDetail, SessionSummary
+from src.schemas.session import RTCIceCandidateBody, RTCSessionDescriptionBody, SessionDetail, SessionSummary
 
 router = APIRouter(prefix="/api")
 
@@ -57,3 +58,39 @@ async def audio_asset_file(
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Audio file missing on disk")
     return FileResponse(path=file_path, media_type=asset.mime_type, filename=file_path.name)
+
+
+@router.post("/rtc/sessions/{session_id}/offer")
+async def rtc_offer(
+    session_id: str,
+    body: RTCSessionDescriptionBody,
+    container: ServiceContainer = Depends(get_container),
+) -> dict[str, str]:
+    try:
+        return await container.rtc_service.create_answer(
+            session_id,
+            body.sdp,
+            body.type,
+            broadcast_event,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/rtc/sessions/{session_id}/ice-candidate")
+async def rtc_ice_candidate(
+    session_id: str,
+    body: RTCIceCandidateBody,
+    container: ServiceContainer = Depends(get_container),
+) -> dict[str, str]:
+    await container.rtc_service.add_ice_candidate(session_id, body.model_dump())
+    return {"status": "ok"}
+
+
+@router.delete("/rtc/sessions/{session_id}")
+async def rtc_hangup(
+    session_id: str,
+    container: ServiceContainer = Depends(get_container),
+) -> dict[str, str]:
+    await container.rtc_service.close_session(session_id)
+    return {"status": "ok"}

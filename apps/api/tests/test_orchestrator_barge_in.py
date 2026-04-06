@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from src.models.call import CallSession
+from src.core.config import Settings
 from src.schemas.session import OutboundEvent
 from src.services.handoff import HandoffService
 from src.services.session_orchestrator import SessionOrchestrator
@@ -35,6 +36,11 @@ class FakeVectorStore:
         return None
 
 
+class FakeToxicityClassifier:
+    def classify(self, text: str):
+        return None
+
+
 class FakeAsyncSession:
     def __init__(self):
         self.values = []
@@ -60,7 +66,7 @@ async def test_main_response_is_dropped_after_interrupt():
         llm_service=SlowLLMService(),
         retrieval_service=FakeRetrievalService(),
         tts_service=TTSSimulator(),
-        handoff_service=HandoffService(),
+        handoff_service=HandoffService(Settings(), toxicity_classifier=FakeToxicityClassifier()),
         audio_storage=FakeAudioStorage(),
         vector_store=FakeVectorStore(),
     )

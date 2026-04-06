@@ -64,17 +64,6 @@ class AudioChunkEvent(BaseModel):
     payload: AudioChunkBody
 
 
-class PlaybackReferenceBody(BaseModel):
-    playback_token: str
-    timestamp_ms: int | None = None
-    data: str
-
-
-class PlaybackReferenceEvent(BaseModel):
-    event: Literal["playback.reference"]
-    payload: PlaybackReferenceBody
-
-
 class TranscriptBody(BaseModel):
     text: str
 
@@ -115,6 +104,17 @@ class PlaybackInterruptBody(BaseModel):
 class PlaybackInterruptEvent(BaseModel):
     event: Literal["playback.interrupt"]
     payload: PlaybackInterruptBody
+
+
+class RTCSessionDescriptionBody(BaseModel):
+    sdp: str
+    type: str
+
+
+class RTCIceCandidateBody(BaseModel):
+    candidate: str | None = None
+    sdpMid: str | None = None
+    sdpMLineIndex: int | None = None
 
 
 class OutboundEvent(BaseModel):
