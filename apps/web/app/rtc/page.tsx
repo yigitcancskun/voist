@@ -6,7 +6,7 @@ export default async function RTCPage() {
   const detail = sessions[0] ? await getSessionDetail(sessions[0].id) : null;
 
   return (
-    <div className="px-7 py-7 sm:px-10 sm:py-8 lg:px-12 lg:py-10">
+    <div className="w-full px-7 py-7 sm:px-10 sm:py-8 lg:px-12 lg:py-10">
       <LiveMonitorConsole initialDetail={detail} initialSessions={sessions} />
     </div>
   );

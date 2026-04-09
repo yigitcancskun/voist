@@ -1,6 +1,7 @@
 "use client"
 
 import Link from "next/link"
+import type { Route } from "next"
 import { usePathname } from "next/navigation"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { AiVoiceIcon } from "@hugeicons/core-free-icons"
@@ -16,6 +17,9 @@ import { cn } from "@/lib/utils"
 
 const NAV_ITEMS = [
   { href: "/rtc", label: "RTC" },
+  { href: "/review", label: "Review" },
+  { href: "/evaluation", label: "Evaluation" },
+  { href: "/exports", label: "Exports" },
 ] as const
 
 export function TopNavigation() {
@@ -42,7 +46,7 @@ export function TopNavigation() {
                     )}
                     data-active={active ? "" : undefined}
                   >
-                    <Link href={item.href}>{item.label}</Link>
+                    <Link href={item.href as Route}>{item.label}</Link>
                   </NavigationMenuLink>
                 </NavigationMenuItem>
               )

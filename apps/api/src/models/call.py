@@ -29,6 +29,10 @@ class CallSession(Base):
         back_populates="session",
         cascade="all, delete-orphan",
     )
+    decision_cases: Mapped[list["DecisionCase"]] = relationship(
+        back_populates="session",
+        cascade="all, delete-orphan",
+    )
 
 
 class CallTurn(Base):
@@ -44,6 +48,14 @@ class CallTurn(Base):
     audio_assets: Mapped[list["AudioAsset"]] = relationship(
         back_populates="turn",
         cascade="all, delete-orphan",
+    )
+    decision_cases_as_user: Mapped[list["DecisionCase"]] = relationship(
+        foreign_keys="DecisionCase.user_turn_id",
+        back_populates="user_turn",
+    )
+    decision_cases_as_response: Mapped[list["DecisionCase"]] = relationship(
+        foreign_keys="DecisionCase.response_turn_id",
+        back_populates="response_turn",
     )
 
 

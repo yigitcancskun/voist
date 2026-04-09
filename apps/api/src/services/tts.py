@@ -61,6 +61,16 @@ class ProviderTTSService:
             logger.exception("tts.synthesize_failed route=%s model_id=%s", route, model_id, exc_info=exc)
             return SynthesizedUtterance(text=text, route=route, provider="simulator")
 
+        logger.info(
+            "tts.synthesize_ok route=%s model_id=%s provider=%s status=%s bytes=%s content_type=%s",
+            route,
+            model_id,
+            "provider",
+            response.status_code,
+            len(response.content),
+            response.headers.get("content-type", "audio/wav"),
+        )
+
         return SynthesizedUtterance(
             text=text,
             route=route,

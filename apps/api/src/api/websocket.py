@@ -7,7 +7,6 @@ from src.core.container import ServiceContainer
 from src.schemas.session import (
     AudioChunkEvent,
     PlaybackFinishedEvent,
-    PlaybackInterruptEvent,
     PlaybackStartedEvent,
     SessionEndEvent,
     SessionStartEvent,
@@ -52,15 +51,6 @@ async def live_session_socket(websocket: WebSocket) -> None:
             elif message_type == "playback.finished" and active_session_id:
                 payload = PlaybackFinishedEvent.model_validate(message)
                 await container.live_session.playback_finished(active_session_id, payload.payload.playback_token)
-
-            elif message_type == "playback.interrupt" and active_session_id:
-                payload = PlaybackInterruptEvent.model_validate(message)
-                await container.live_session.playback_interrupt(
-                    active_session_id,
-                    payload.payload.playback_token,
-                    payload.payload.transcript_preview,
-                    broadcast_event,
-                )
 
             elif message_type == "transcript.partial" and active_session_id:
                 payload = TranscriptPartialEvent.model_validate(message)

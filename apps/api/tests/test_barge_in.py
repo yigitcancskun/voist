@@ -19,8 +19,7 @@ def test_barge_in_requires_consecutive_positive_frames():
     )
     engine = BargeInEngine(settings)
     scores = iter([0.75, 0.2, 0.75, 0.75])
-    engine._vad_score = lambda _audio: next(scores)  # type: ignore[method-assign]
-    engine._speech_score = lambda _audio: 0.95  # type: ignore[method-assign]
+    engine._vad_score = lambda _session_id, _audio: next(scores)  # type: ignore[method-assign]
 
     first = engine.process_chunk("s1", _tone_bytes(320), agent_speaking=True, timestamp_ms=1)
     second = engine.process_chunk("s1", _tone_bytes(1280), agent_speaking=True, timestamp_ms=2)
@@ -39,14 +38,13 @@ def test_barge_in_negative_frames_release_candidate():
     )
     engine = BargeInEngine(settings)
     scores = iter([0.8, 0.8, 0.1, 0.1, 0.8, 0.8])
-    engine._vad_score = lambda _audio: next(scores)  # type: ignore[method-assign]
-    engine._speech_score = lambda _audio: 0.1  # type: ignore[method-assign]
+    engine._vad_score = lambda _session_id, _audio: next(scores)  # type: ignore[method-assign]
 
     first = engine.process_chunk("s1", _tone_bytes(640), agent_speaking=True, timestamp_ms=1)
     second = engine.process_chunk("s1", _tone_bytes(1280), agent_speaking=True, timestamp_ms=2)
 
     assert any(event.kind == "candidate" for event in first)
-    assert any(event.kind == "candidate" for event in second)
+    assert any(event.kind == "rejected" for event in second)
 
 
 def test_barge_in_interrupts_when_speech_score_crosses_threshold():
@@ -57,12 +55,11 @@ def test_barge_in_interrupts_when_speech_score_crosses_threshold():
         barge_in_speech_threshold=0.8,
     )
     engine = BargeInEngine(settings)
-    engine._vad_score = lambda _audio: 0.9  # type: ignore[method-assign]
-    engine._speech_score = lambda _audio: 0.95  # type: ignore[method-assign]
+    engine._vad_score = lambda _session_id, _audio: 0.9  # type: ignore[method-assign]
 
     events = engine.process_chunk("s1", _tone_bytes(640), agent_speaking=True, timestamp_ms=10)
 
     assert any(event.kind == "interrupt" for event in events)
     interrupt = next(event for event in events if event.kind == "interrupt")
-    assert interrupt.speech_score == 0.95
+    assert interrupt.speech_score == 0.9
     assert interrupt.captured_audio

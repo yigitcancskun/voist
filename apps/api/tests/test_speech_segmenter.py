@@ -1,10 +1,16 @@
+from pathlib import Path
+
 from src.core.config import Settings
-from src.services.speech_segmenter import SpeechSegmenter
+from src.services.speech_segmenter import FireRedVADService, HeuristicVADService, SILERO_MIN_SAMPLES, SileroVADService, SpeechSegmenter, build_vad_service
 
 
 class FakeVADService:
-    def score_pcm16(self, audio_bytes: bytes) -> float:
+    def score_pcm16(self, audio_bytes: bytes, *, stream_key: str = "default") -> float:
+        del stream_key
         return 0.9 if any(audio_bytes) else 0.0
+
+    def reset_stream(self, stream_key: str) -> None:
+        del stream_key
 
 
 def test_speech_segmenter_waits_for_silence_before_finalizing():
@@ -42,3 +48,58 @@ def test_force_start_seeds_active_segment():
     assert seeded
     result = segmenter.process_chunk("call", b"\x00\x00" * 320)
     assert result.speech_active is True or result.completed_segments
+
+
+def test_build_vad_service_defaults_to_silero():
+    assert isinstance(build_vad_service(Settings()), SileroVADService)
+
+
+def test_build_vad_service_supports_heuristic_provider():
+    assert isinstance(build_vad_service(Settings(vad_provider="heuristic")), HeuristicVADService)
+
+
+def test_build_vad_service_supports_firered_provider():
+    assert isinstance(build_vad_service(Settings(vad_provider="firered")), FireRedVADService)
+
+
+def test_firered_resolves_stream_subdirectory(tmp_path: Path):
+    root_dir = tmp_path / "FireRedVAD"
+    stream_dir = root_dir / "Stream-VAD"
+    stream_dir.mkdir(parents=True)
+    service = FireRedVADService(Settings(vad_provider="firered", firered_vad_model_dir=str(root_dir)))
+
+    assert service._resolve_model_dir() == stream_dir
+
+
+def test_firered_accepts_direct_stream_directory(tmp_path: Path):
+    stream_dir = tmp_path / "Stream-VAD"
+    stream_dir.mkdir(parents=True)
+    service = FireRedVADService(Settings(vad_provider="firered", firered_vad_model_dir=str(stream_dir)))
+
+    assert service._resolve_model_dir() == stream_dir
+
+
+def test_silero_short_chunks_fall_back_to_heuristic():
+    service = SileroVADService()
+    service._model = object()
+    service._torch = None
+    short_audio = b"\x01\x00" * (SILERO_MIN_SAMPLES - 1)
+
+    score = service.score_pcm16(short_audio)
+
+    assert 0.0 <= score <= 1.0
+
+
+def test_silero_runtime_error_falls_back_to_heuristic():
+    class BrokenModel:
+        def __call__(self, waveform, sample_rate):
+            raise RuntimeError("boom")
+
+    service = SileroVADService()
+    service._model = BrokenModel()
+    service._torch = __import__("torch")
+    audio = b"\x01\x00" * SILERO_MIN_SAMPLES
+
+    score = service.score_pcm16(audio)
+
+    assert 0.0 <= score <= 1.0

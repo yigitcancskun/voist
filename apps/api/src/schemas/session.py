@@ -40,10 +40,121 @@ class AudioAssetRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class DecisionAssessmentRead(BaseModel):
+    decision: str
+    summary_reason: str
+    quality_risk: str | None = None
+    policy_risk: str | None = None
+    uncertainty_risk: str | None = None
+    risk_labels: list[str] = []
+    raw_payload: dict[str, Any] = {}
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class DecisionCaseRead(BaseModel):
+    id: int
+    session_id: str
+    user_turn_id: int
+    response_turn_id: int | None = None
+    source: str
+    topic: str
+    prompt: str
+    response: str
+    expected_response: str
+    decision: str
+    approved: str
+    label: list[str] = []
+    reviewer: str
+    notes: str
+    metadata: dict[str, Any] = Field(default_factory=dict, validation_alias="metadata_json")
+    created_at: datetime
+    updated_at: datetime | None = None
+    assessments: list[DecisionAssessmentRead] = []
+
+    model_config = {"from_attributes": True}
+
+
 class SessionDetail(BaseModel):
     session: SessionSummary
     turns: list[TurnRead]
     audio_assets: list[AudioAssetRead] = []
+    decision_cases: list[DecisionCaseRead] = []
+
+
+class DecisionCaseUpdateBody(BaseModel):
+    approved: str | None = None
+    label: list[str] | None = None
+    expected_response: str | None = None
+    response: str | None = None
+    reviewer: str | None = None
+    notes: str | None = None
+    topic: str | None = None
+
+
+class ExportBatchItemRead(BaseModel):
+    id: int
+    case_id: int
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class ExportBatchRead(BaseModel):
+    id: int
+    format: str
+    status: str
+    created_by: str
+    filters_json: dict[str, Any] = Field(default_factory=dict, validation_alias="filters_json")
+    record_count: int
+    payload_json: list[dict[str, Any]] = Field(default_factory=list, validation_alias="payload_json")
+    created_at: datetime
+    items: list[ExportBatchItemRead] = []
+
+    model_config = {"from_attributes": True}
+
+
+class SFTExportCreateBody(BaseModel):
+    created_by: str = ""
+    approved: str = "approved"
+    topics: list[str] | None = None
+
+
+class EvaluationRunItemRead(BaseModel):
+    id: int
+    case_id: int
+    expected_decision: str
+    predicted_decision: str
+    expected_topic: str
+    predicted_topic: str
+    matched: bool
+    details_json: dict[str, Any] = Field(default_factory=dict, validation_alias="details_json")
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class EvaluationRunRead(BaseModel):
+    id: int
+    kind: str
+    created_by: str
+    filters_json: dict[str, Any] = Field(default_factory=dict, validation_alias="filters_json")
+    case_count: int
+    match_count: int
+    accuracy: float
+    summary_json: dict[str, Any] = Field(default_factory=dict, validation_alias="summary_json")
+    created_at: datetime
+    items: list[EvaluationRunItemRead] = []
+
+    model_config = {"from_attributes": True}
+
+
+class ReplayEvaluationCreateBody(BaseModel):
+    created_by: str = ""
+    approved: str | None = None
+    topics: list[str] | None = None
+    limit: int = 50
 
 
 class SessionStartMetadata(BaseModel):
@@ -94,16 +205,6 @@ class PlaybackStartedEvent(BaseModel):
 class PlaybackFinishedEvent(BaseModel):
     event: Literal["playback.finished"]
     payload: PlaybackBody
-
-
-class PlaybackInterruptBody(BaseModel):
-    playback_token: str | None = None
-    transcript_preview: str | None = None
-
-
-class PlaybackInterruptEvent(BaseModel):
-    event: Literal["playback.interrupt"]
-    payload: PlaybackInterruptBody
 
 
 class RTCSessionDescriptionBody(BaseModel):

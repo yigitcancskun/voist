@@ -228,14 +228,19 @@ class RTCService:
         session.outbound_track.clear()
 
     async def _consume_remote_audio(self, session_id: str, track, publish) -> None:
-        try:
-            while True:
+        while True:
+            try:
                 frame = await track.recv()
+            except Exception:
+                logger.info("rtc.remote_audio_ended session_id=%s", session_id)
+                break
+
+            try:
                 audio_bytes = self._frame_to_pcm16(frame)
                 if audio_bytes:
                     await self.container.live_session.ingest_audio(session_id, audio_bytes, publish)
-        except Exception:
-            logger.info("rtc.remote_audio_ended session_id=%s", session_id)
+            except Exception:
+                logger.exception("rtc.remote_audio_ingest_failed session_id=%s", session_id)
 
     def _frame_to_pcm16(self, frame) -> bytes:
         if self._input_resampler is None:

@@ -8,9 +8,10 @@ from uuid import uuid4
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.call import CallSession, CallTurn, SystemEvent
+from src.models.decision import DecisionAssessment, DecisionCase
 from src.models.enums import EventType, SessionState, TurnRole
 from src.schemas.session import OutboundEvent
-from src.services.handoff import HandoffService
+from src.services.handoff import HandoffDecision, HandoffService
 from src.services.llm import LLMService
 from src.services.retrieval import RetrievalService
 from src.services.audio_storage import AudioStorageService
@@ -60,9 +61,59 @@ class SessionOrchestrator:
         self.audio_storage = audio_storage
         self.vector_store = vector_store
         self.rtc_service = None
-        self._active_main_tasks: dict[str, asyncio.Task[None]] = {}
+        self._active_main_tasks: dict[str, asyncio.Task[CallTurn | None]] = {}
         self._active_response_tokens: dict[str, str] = {}
         self._playing_response_tokens: dict[str, str] = {}
+
+    async def _persist_decision_case(
+        self,
+        *,
+        db: AsyncSession,
+        session: CallSession,
+        user_turn: CallTurn | None,
+        response_turn: CallTurn | None,
+        decision: str,
+        summary_reason: str,
+        raw_payload: dict,
+        risk_labels: list[str],
+    ) -> None:
+        assert user_turn is not None
+        case = DecisionCase(
+            session_id=session.id,
+            user_turn_id=user_turn.id,
+            response_turn_id=response_turn.id if response_turn else None,
+            source="rtc_live_session",
+            topic=str(raw_payload.get("topic", "general") or "general"),
+            prompt=user_turn.content,
+            response=response_turn.content if response_turn else "",
+            expected_response="",
+            decision=decision,
+            approved="pending",
+            label=[],
+            reviewer="",
+            notes="",
+            metadata_json={
+                "session_state": session.state.value if hasattr(session.state, "value") else str(session.state),
+                "user_turn_role": user_turn.role.value if hasattr(user_turn.role, "value") else str(user_turn.role),
+                "response_turn_role": response_turn.role.value if response_turn and hasattr(response_turn.role, "value") else (str(response_turn.role) if response_turn else None),
+                "stt_confidence": user_turn.stt_confidence,
+                **raw_payload,
+            },
+        )
+        db.add(case)
+        await db.flush()
+        db.add(
+            DecisionAssessment(
+                case_id=case.id,
+                decision=decision,
+                summary_reason=summary_reason,
+                quality_risk=raw_payload.get("quality_risk"),
+                policy_risk=raw_payload.get("policy_risk"),
+                uncertainty_risk=raw_payload.get("uncertainty_risk"),
+                risk_labels=risk_labels,
+                raw_payload=raw_payload,
+            )
+        )
 
     async def _index_turn_safe(
         self,
@@ -118,28 +169,43 @@ class SessionOrchestrator:
             text=transcript,
             created_at=user_turn.created_at.isoformat() if user_turn.created_at else "",
         ))
-        decision = self.handoff_service.evaluate(transcript)
-        if decision.triggered:
-            await self._trigger_handoff(db, session, decision.reason or "handoff", publish)
+        preflight_decision = self.handoff_service.evaluate(transcript)
+        if preflight_decision.triggered:
+            await self._trigger_handoff(
+                db,
+                session,
+                user_turn,
+                preflight_decision.reason or "handoff",
+                publish,
+                handoff_decision=preflight_decision,
+            )
             await db.flush()
             return user_turn
 
         playback_token = self.begin_response_cycle(session.id)
         logger.info("relay.start call_id=%s", session.id)
         main_task = asyncio.create_task(self._run_main_route(db, session, transcript, publish, playback_token))
+        assistant_turn: CallTurn | None = None
 
         try:
-            await main_task
+            assistant_turn = await main_task
         except asyncio.CancelledError:
             if session.state != SessionState.HANDOFF_TRIGGERED:
                 raise
         except TimeoutError:
             session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
-            decision = self.handoff_service.evaluate(transcript)
-            if decision.triggered:
+            fallback_decision = self.handoff_service.evaluate(transcript)
+            if fallback_decision.triggered:
                 if not main_task.done():
                     main_task.cancel()
-                await self._trigger_handoff(db, session, decision.reason or "LLM timeout", publish)
+                await self._trigger_handoff(
+                    db,
+                    session,
+                    user_turn,
+                    fallback_decision.reason or "LLM timeout",
+                    publish,
+                    handoff_decision=fallback_decision,
+                )
         except Exception as exc:
             session.consecutive_system_errors = (session.consecutive_system_errors or 0) + 1
             db.add(
@@ -149,14 +215,49 @@ class SessionOrchestrator:
                     payload={"error": str(exc)},
                 )
             )
-            decision = self.handoff_service.evaluate(transcript)
-            if decision.triggered:
-                await self._trigger_handoff(db, session, decision.reason or "System error", publish)
+            fallback_decision = self.handoff_service.evaluate(transcript)
+            if fallback_decision.triggered:
+                await self._trigger_handoff(
+                    db,
+                    session,
+                    user_turn,
+                    fallback_decision.reason or "System error",
+                    publish,
+                    handoff_decision=fallback_decision,
+                )
             else:
                 raise
         finally:
             self._active_main_tasks.pop(session.id, None)
             await db.flush()
+        if assistant_turn is not None:
+            await self._persist_decision_case(
+                db=db,
+                session=session,
+                user_turn=user_turn,
+                response_turn=assistant_turn,
+                decision=preflight_decision.decision,
+                summary_reason=preflight_decision.summary_reason,
+                risk_labels=preflight_decision.risk_labels,
+                raw_payload={
+                    "topic": preflight_decision.topic,
+                    "route": "main",
+                    "quality_risk": preflight_decision.quality_risk.level,
+                    "quality_reasons": preflight_decision.quality_risk.reasons,
+                    "quality_rules": preflight_decision.quality_risk.triggered_rules,
+                    "policy_risk": preflight_decision.policy_risk.level,
+                    "policy_reasons": preflight_decision.policy_risk.reasons,
+                    "policy_rules": preflight_decision.policy_risk.triggered_rules,
+                    "uncertainty_risk": preflight_decision.uncertainty_risk.level,
+                    "uncertainty_reasons": preflight_decision.uncertainty_risk.reasons,
+                    "uncertainty_rules": preflight_decision.uncertainty_risk.triggered_rules,
+                    "triggered_rules": preflight_decision.triggered_rules,
+                    "handoff_triggered": preflight_decision.triggered,
+                    "handoff_reason": preflight_decision.summary_reason,
+                    "toxicity_label": preflight_decision.toxicity_label,
+                    "toxicity_score": preflight_decision.toxicity_score,
+                },
+            )
         return user_turn
 
     async def _run_main_route(
@@ -166,7 +267,7 @@ class SessionOrchestrator:
         transcript: str,
         publish: EventPublisher,
         playback_token: str,
-    ) -> None:
+    ) -> CallTurn | None:
         self._active_main_tasks[session.id] = asyncio.current_task()  # type: ignore[assignment]
         started = time.perf_counter()
         try:
@@ -183,7 +284,7 @@ class SessionOrchestrator:
         try:
             async for token in self.llm_service.stream_response(transcript, context.to_prompt()):
                 if not self.is_token_active(session.id, playback_token):
-                    return
+                    return None
                 if first_token_ms is None:
                     first_token_ms = (time.perf_counter() - started) * 1000
                     session.avg_main_latency_ms = first_token_ms
@@ -207,9 +308,9 @@ class SessionOrchestrator:
         response_text = sanitize_voice_text(response_text)
         utterance = await self.tts_service.synthesize(response_text, route="main")
         if not self.is_token_active(session.id, playback_token):
-            return
+            return None
         delivered_via_webrtc = False
-        if self.rtc_service is not None:
+        if self.rtc_service is not None and not utterance.audio_bytes:
             delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
                 session.id,
                 playback_token,
@@ -218,6 +319,15 @@ class SessionOrchestrator:
             )
         total_latency_ms = (time.perf_counter() - started) * 1000
         session.total_latency_ms = total_latency_ms
+        logger.info(
+            "tts.main_payload call_id=%s provider=%s delivery=%s audio_bytes=%s content_type=%s playback_token=%s",
+            session.id,
+            utterance.provider,
+            "webrtc" if delivered_via_webrtc else ("inline" if utterance.audio_bytes else "none"),
+            len(utterance.audio_bytes) if utterance.audio_bytes else 0,
+            utterance.content_type,
+            playback_token,
+        )
         logger.info("relay.main_done call_id=%s total_latency_ms=%.2f", session.id, total_latency_ms)
         assistant_turn = CallTurn(session_id=session.id, role=TurnRole.ASSISTANT, content=utterance.text, route="main")
         db.add(assistant_turn)
@@ -265,13 +375,16 @@ class SessionOrchestrator:
             )
         )
         self._active_main_tasks.pop(session.id, None)
+        return assistant_turn
 
     async def _trigger_handoff(
         self,
         db: AsyncSession,
         session: CallSession,
+        user_turn: CallTurn | None,
         reason: str,
         publish: EventPublisher,
+        handoff_decision: HandoffDecision | None = None,
     ) -> None:
         if session.state == SessionState.HANDOFF_TRIGGERED:
             return
@@ -283,13 +396,22 @@ class SessionOrchestrator:
         if not self.is_token_active(session.id, playback_token):
             return
         delivered_via_webrtc = False
-        if self.rtc_service is not None:
+        if self.rtc_service is not None and not utterance.audio_bytes:
             delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
                 session.id,
                 playback_token,
                 utterance,
                 publish,
             )
+        logger.info(
+            "tts.handoff_payload call_id=%s provider=%s delivery=%s audio_bytes=%s content_type=%s playback_token=%s",
+            session.id,
+            utterance.provider,
+            "webrtc" if delivered_via_webrtc else ("inline" if utterance.audio_bytes else "none"),
+            len(utterance.audio_bytes) if utterance.audio_bytes else 0,
+            utterance.content_type,
+            playback_token,
+        )
         handoff_turn = CallTurn(
             session_id=session.id,
             role=TurnRole.HANDOFF,
@@ -307,6 +429,14 @@ class SessionOrchestrator:
                 payload={
                     "reason": reason,
                     "text": utterance.text,
+                    "decision": handoff_decision.decision if handoff_decision else "handoff",
+                    "topic": handoff_decision.topic if handoff_decision else "general",
+                    "summary_reason": handoff_decision.summary_reason if handoff_decision else reason,
+                    "risk_labels": handoff_decision.risk_labels if handoff_decision else risk_labels,
+                    "triggered_rules": handoff_decision.triggered_rules if handoff_decision else risk_labels,
+                    "quality_risk": handoff_decision.quality_risk.level if handoff_decision else "unknown",
+                    "policy_risk": handoff_decision.policy_risk.level if handoff_decision else "unknown",
+                    "uncertainty_risk": handoff_decision.uncertainty_risk.level if handoff_decision else "unknown",
                     "role": TurnRole.HANDOFF.value,
                     "route": "handoff",
                     "playback_token": playback_token,
@@ -326,8 +456,49 @@ class SessionOrchestrator:
         except Exception:
             logger.exception("audio_storage.handoff_failed call_id=%s", session.id)
         db.add(
-            SystemEvent(session_id=session.id, event_type=EventType.HANDOFF, payload={"reason": reason})
+            SystemEvent(
+                session_id=session.id,
+                event_type=EventType.HANDOFF,
+                payload={
+                    "reason": reason,
+                    **(handoff_decision.to_payload() if handoff_decision else {}),
+                },
+            )
         )
+        risk_labels = list(handoff_decision.risk_labels) if handoff_decision else []
+        if handoff_decision is not None and handoff_decision.toxicity_label == "toxic" and "toxicity_risk" not in risk_labels:
+            risk_labels.append("toxicity_risk")
+        if handoff_decision is not None and handoff_decision.summary_reason == "Customer requested human escalation." and "escalation_request" not in risk_labels:
+            risk_labels.append("escalation_request")
+        if not risk_labels:
+            risk_labels.append("handoff")
+        if user_turn is not None:
+            await self._persist_decision_case(
+                db=db,
+                session=session,
+                user_turn=user_turn,
+                response_turn=handoff_turn,
+                decision="handoff",
+                summary_reason=handoff_decision.summary_reason if handoff_decision else reason,
+                risk_labels=risk_labels,
+                raw_payload={
+                    "topic": handoff_decision.topic if handoff_decision else "general",
+                    "route": "handoff",
+                    "quality_risk": handoff_decision.quality_risk.level if handoff_decision else "unknown",
+                    "quality_reasons": handoff_decision.quality_risk.reasons if handoff_decision else [],
+                    "quality_rules": handoff_decision.quality_risk.triggered_rules if handoff_decision else [],
+                    "policy_risk": handoff_decision.policy_risk.level if handoff_decision else "unknown",
+                    "policy_reasons": handoff_decision.policy_risk.reasons if handoff_decision else [],
+                    "policy_rules": handoff_decision.policy_risk.triggered_rules if handoff_decision else [],
+                    "uncertainty_risk": handoff_decision.uncertainty_risk.level if handoff_decision else "unknown",
+                    "uncertainty_reasons": handoff_decision.uncertainty_risk.reasons if handoff_decision else [],
+                    "uncertainty_rules": handoff_decision.uncertainty_risk.triggered_rules if handoff_decision else [],
+                    "triggered_rules": handoff_decision.triggered_rules if handoff_decision else risk_labels,
+                    "handoff_reason": reason,
+                    "toxicity_label": getattr(handoff_decision, "toxicity_label", None),
+                    "toxicity_score": getattr(handoff_decision, "toxicity_score", None),
+                },
+            )
 
     def cancel_main_route(self, session_id: str) -> None:
         task = self._active_main_tasks.get(session_id)

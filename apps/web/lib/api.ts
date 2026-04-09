@@ -1,6 +1,12 @@
 import {
+  DecisionCase,
+  EvaluationRun,
+  ExportBatch,
+  ReplayEvaluationCreatePayload,
   RTCIceCandidatePayload,
   RTCSessionDescriptionPayload,
+  SftExportCreatePayload,
+  ReviewCaseUpdatePayload,
   SessionDetail,
   SessionSummary,
 } from "@/lib/types";
@@ -30,6 +36,87 @@ export async function getSessionDetail(sessionId: string): Promise<SessionDetail
   } catch {
     return null;
   }
+}
+
+export async function getReviewCases(params?: {
+  limit?: number;
+  approved?: string;
+  decision?: string;
+  sessionId?: string;
+}): Promise<DecisionCase[]> {
+  const search = new URLSearchParams();
+  if (params?.limit) {
+    search.set("limit", String(params.limit));
+  }
+  if (params?.approved) {
+    search.set("approved", params.approved);
+  }
+  if (params?.decision) {
+    search.set("decision", params.decision);
+  }
+  if (params?.sessionId) {
+    search.set("session_id", params.sessionId);
+  }
+  const query = search.toString();
+  return fetchJson<DecisionCase[]>(`/api/review-cases${query ? `?${query}` : ""}`);
+}
+
+export async function updateReviewCase(
+  caseId: number,
+  payload: ReviewCaseUpdatePayload
+): Promise<DecisionCase> {
+  const response = await fetch(`${API_BASE}/api/review-cases/${caseId}`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(detail || "Review case update failed");
+  }
+  return response.json() as Promise<DecisionCase>;
+}
+
+export async function getExportBatches(limit = 20): Promise<ExportBatch[]> {
+  return fetchJson<ExportBatch[]>(`/api/export-batches?limit=${limit}`);
+}
+
+export async function createSftExport(payload: SftExportCreatePayload): Promise<ExportBatch> {
+  const response = await fetch(`${API_BASE}/api/exports/sft`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(detail || "SFT export failed");
+  }
+  return response.json() as Promise<ExportBatch>;
+}
+
+export async function getEvaluationRuns(limit = 20): Promise<EvaluationRun[]> {
+  return fetchJson<EvaluationRun[]>(`/api/evaluations?limit=${limit}`);
+}
+
+export async function createReplayEvaluation(
+  payload: ReplayEvaluationCreatePayload
+): Promise<EvaluationRun> {
+  const response = await fetch(`${API_BASE}/api/evaluations/replay`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(detail || "Replay evaluation failed");
+  }
+  return response.json() as Promise<EvaluationRun>;
 }
 
 export async function createRtcAnswer(

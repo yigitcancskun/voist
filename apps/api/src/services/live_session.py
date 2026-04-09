@@ -71,6 +71,8 @@ class LiveSessionService:
                 return
 
             agent_speaking = self.container.orchestrator.is_agent_speaking(session.id)
+            interrupt_confirmed = False
+            trailing_audio = b""
             filtered_audio = audio_bytes
             if self.container.settings.barge_in_enabled:
                 result = self.container.barge_in.process_chunk(
@@ -94,6 +96,8 @@ class LiveSessionService:
                             )
                         )
                     elif event.kind == "interrupt":
+                        interrupt_confirmed = True
+                        trailing_audio = event.trailing_audio
                         playback_token = self.container.orchestrator.interrupt_response(session.id)
                         self.container.rtc_service.interrupt_playback(session.id)
                         seeded_audio = self.container.speech_segmenter.force_start(session.id, event.captured_audio)
@@ -116,11 +120,20 @@ class LiveSessionService:
                         )
 
             partial_text = ""
-            if not agent_speaking:
-                segment_result = self.container.speech_segmenter.process_chunk(session.id, filtered_audio)
+            if not agent_speaking or interrupt_confirmed:
+                post_interrupt_audio = trailing_audio if interrupt_confirmed and trailing_audio else filtered_audio
+                segment_result = self.container.speech_segmenter.process_chunk(session.id, post_interrupt_audio)
                 self.audio_buffers[session.id] = bytearray(segment_result.active_audio)
                 self.raw_audio_buffers[session.id] = bytearray(segment_result.active_audio)
                 completed_segments.extend(segment_result.completed_segments)
+                if interrupt_confirmed:
+                    await publish(
+                        OutboundEvent(
+                            type="barge_in.telemetry",
+                            session_id=session.id,
+                            payload={"stage": "collecting_post_interrupt"},
+                        )
+                    )
                 partial_text = await self._maybe_emit_partial_transcript(session.id, publish)
             decision = self.container.handoff_service.evaluate(partial_text if partial_text else None)
             if decision.triggered:
@@ -128,8 +141,10 @@ class LiveSessionService:
                 await self.container.orchestrator._trigger_handoff(  # noqa: SLF001
                     db,
                     session,
+                    None,
                     decision.reason or "Risk threshold crossed",
                     publish,
+                    handoff_decision=decision,
                 )
                 await publish(
                     OutboundEvent(
@@ -144,6 +159,13 @@ class LiveSessionService:
             self.audio_buffers[session_id] = bytearray(segment_audio)
             self.raw_audio_buffers[session_id] = bytearray(segment_audio)
             await self.finalize_transcript(session_id, "", publish)
+            await publish(
+                OutboundEvent(
+                    type="barge_in.telemetry",
+                    session_id=session_id,
+                    payload={"stage": "finalized"},
+                )
+            )
 
     async def publish_partial_transcript(self, session_id: str, text: str, publish) -> None:
         await publish(
@@ -230,34 +252,24 @@ class LiveSessionService:
             self.last_final_transcript_at[session.id] = time.monotonic()
             self._reset_buffers(session.id)
             self.container.barge_in.reset_session(session.id)
+            self.container.speech_segmenter.reset_session(session.id)
             await db.commit()
 
     async def playback_started(self, session_id: str, playback_token: str) -> None:
         self._reset_buffers(session_id)
+        self.container.barge_in.reset_session(session_id)
         self.container.speech_segmenter.reset_session(session_id)
         self.container.orchestrator.mark_playback_started(session_id, playback_token)
 
     async def playback_finished(self, session_id: str, playback_token: str) -> None:
         self.container.orchestrator.mark_playback_finished(session_id, playback_token)
+        carryover_audio = self.container.barge_in.take_recent_audio(session_id)
         self._reset_buffers(session_id)
         self.container.speech_segmenter.reset_session(session_id)
-
-    async def playback_interrupt(self, session_id: str, playback_token: str | None, transcript_preview: str | None, publish) -> None:
-        _ = transcript_preview
-        actual_token = self.container.orchestrator.interrupt_response(session_id)
-        self.container.rtc_service.interrupt_playback(session_id)
-        await publish(
-            OutboundEvent(
-                type="system.interrupt",
-                session_id=session_id,
-                payload={
-                    "timestamp_ms": int(time.time() * 1000),
-                    "reason": "browser_stt_barge_in",
-                    "speech_score": 1.0,
-                    "playback_token": actual_token or playback_token,
-                },
-            )
-        )
+        if carryover_audio and self._has_speech_energy(carryover_audio):
+            seeded_audio = self.container.speech_segmenter.force_start(session_id, carryover_audio)
+            self.audio_buffers[session_id] = bytearray(seeded_audio)
+            self.raw_audio_buffers[session_id] = bytearray(seeded_audio)
 
     async def end_session(self, session_id: str) -> None:
         pending_segment = self.container.speech_segmenter.force_finalize(session_id)
@@ -287,8 +299,7 @@ class LiveSessionService:
     async def _publish_barge_in(self, session_id: str, event, publish) -> None:
         stage_map = {
             "candidate": "gate1_candidate",
-            "gate2_check": "gate2_check",
-            "gate2_rejected": "gate2_rejected",
+            "rejected": "rejected",
             "interrupt": "interrupt_confirmed",
         }
         await publish(

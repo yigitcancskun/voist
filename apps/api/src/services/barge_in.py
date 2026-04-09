@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import csv
 from dataclasses import dataclass, field
 from threading import RLock
-from typing import Any
-
-import numpy as np
 
 from src.core.config import Settings
+from src.services.speech_segmenter import VADService, build_vad_service
+
+SAMPLE_RATE = 16_000
 
 
 @dataclass(slots=True)
@@ -17,6 +16,7 @@ class BargeInEvent:
     vad_score: float | None = None
     speech_score: float | None = None
     captured_audio: bytes = b""
+    trailing_audio: bytes = b""
 
 
 @dataclass(slots=True)
@@ -24,12 +24,11 @@ class _SessionState:
     ring_buffer: bytearray = field(default_factory=bytearray)
     frame_buffer: bytearray = field(default_factory=bytearray)
     candidate_audio: bytearray = field(default_factory=bytearray)
+    candidate_scores: list[float] = field(default_factory=list)
     positive_frames: int = 0
     negative_frames: int = 0
     candidate_active: bool = False
     candidate_emitted: bool = False
-    gate2_checked: bool = False
-    gate2_rejected_emitted: bool = False
 
 
 @dataclass(slots=True)
@@ -49,28 +48,32 @@ class BargeInProcessResult:
 
 
 class BargeInEngine:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, vad_service: VADService | None = None) -> None:
         self.settings = settings
         self._sessions: dict[str, _SessionState] = {}
         self._lock = RLock()
-        self._torch: Any | None = None
-        self._torchaudio: Any | None = None
-        self._silero_model: Any | None = None
-        self._silero_failed = False
-        self._onnxruntime: Any | None = None
-        self._hf_hub_download: Any | None = None
-        self._yamnet_session: Any | None = None
-        self._yamnet_input_name: str | None = None
-        self._yamnet_speech_indexes: list[int] = []
-        self._yamnet_failed = False
-        self._frame_bytes = int(settings.barge_in_vad_frame_ms * 16_000 / 1000) * 2
-        self._ring_buffer_bytes = int(settings.barge_in_ring_buffer_ms * 16_000 / 1000) * 2
-        self._pre_roll_bytes = int(settings.barge_in_pre_roll_ms * 16_000 / 1000) * 2
-        self._gate2_window_bytes = int(settings.barge_in_gate2_window_ms * 16_000 / 1000) * 2
+        self._vad_service = vad_service or build_vad_service(settings)
+        self._frame_bytes = int(settings.barge_in_vad_frame_ms * SAMPLE_RATE / 1000) * 2
+        self._ring_buffer_bytes = int(settings.barge_in_ring_buffer_ms * SAMPLE_RATE / 1000) * 2
+        self._pre_roll_bytes = int(settings.barge_in_pre_roll_ms * SAMPLE_RATE / 1000) * 2
+        self._confirm_window_bytes = int(settings.barge_in_gate2_window_ms * SAMPLE_RATE / 1000) * 2
 
     def reset_session(self, session_id: str) -> None:
         with self._lock:
             self._sessions.pop(session_id, None)
+        self._vad_service.reset_stream(self._stream_key(session_id))
+
+    def take_recent_audio(self, session_id: str) -> bytes:
+        with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None or not state.ring_buffer:
+                return b""
+            recent_audio = bytes(state.ring_buffer)
+            self._clear_candidate(state)
+            state.frame_buffer.clear()
+            state.ring_buffer.clear()
+        self._vad_service.reset_stream(self._stream_key(session_id))
+        return recent_audio
 
     def process_chunk(
         self,
@@ -85,280 +88,99 @@ class BargeInEngine:
 
         with self._lock:
             state = self._sessions.setdefault(session_id, _SessionState())
-            filtered_audio = audio_bytes
-
-            state.ring_buffer.extend(filtered_audio)
+            state.ring_buffer.extend(audio_bytes)
             if len(state.ring_buffer) > self._ring_buffer_bytes:
                 del state.ring_buffer[:-self._ring_buffer_bytes]
 
             if not agent_speaking:
+                self._clear_candidate(state)
                 state.frame_buffer.clear()
-                state.candidate_audio.clear()
-                state.positive_frames = 0
-                state.negative_frames = 0
-                state.candidate_active = False
-                state.candidate_emitted = False
-                return BargeInProcessResult([], filtered_audio)
+                self._vad_service.reset_stream(self._stream_key(session_id))
+                return BargeInProcessResult([], audio_bytes)
 
-            state.frame_buffer.extend(filtered_audio)
+            state.frame_buffer.extend(audio_bytes)
             events: list[BargeInEvent] = []
 
             while len(state.frame_buffer) >= self._frame_bytes:
-                frame = bytes(state.frame_buffer[:self._frame_bytes])
-                del state.frame_buffer[:self._frame_bytes]
-                if not frame or not any(frame):
+                frame = bytes(state.frame_buffer[: self._frame_bytes])
+                del state.frame_buffer[: self._frame_bytes]
+                if not any(frame):
+                    self._register_negative_frame(state)
                     continue
-                vad_score = self._vad_score(frame)
 
+                vad_score = self._vad_score(session_id, frame)
                 if vad_score >= self.settings.barge_in_vad_threshold:
                     state.positive_frames += 1
                     state.negative_frames = 0
                 else:
-                    state.negative_frames += 1
-                    if not state.candidate_active:
-                        state.positive_frames = 0
+                    self._register_negative_frame(state)
 
                 if not state.candidate_active and state.positive_frames >= self.settings.barge_in_positive_frames_required:
                     state.candidate_active = True
                     state.candidate_emitted = False
                     state.candidate_audio = bytearray(state.ring_buffer[-self._pre_roll_bytes :])
+                    state.candidate_scores = []
 
-                if state.candidate_active:
-                    state.candidate_audio.extend(frame)
-                    if not state.candidate_emitted:
-                        events.append(
-                            BargeInEvent(
-                                kind="candidate",
-                                timestamp_ms=timestamp_ms,
-                                vad_score=vad_score,
-                            )
+                if not state.candidate_active:
+                    continue
+
+                state.candidate_audio.extend(frame)
+                state.candidate_scores.append(vad_score)
+                if not state.candidate_emitted:
+                    events.append(BargeInEvent(kind="candidate", timestamp_ms=timestamp_ms, vad_score=vad_score))
+                    state.candidate_emitted = True
+
+                if state.negative_frames >= self.settings.barge_in_negative_frames_required:
+                    average_score = sum(state.candidate_scores) / max(1, len(state.candidate_scores))
+                    events.append(
+                        BargeInEvent(
+                            kind="rejected",
+                            timestamp_ms=timestamp_ms,
+                            vad_score=vad_score,
+                            speech_score=average_score,
                         )
-                        state.candidate_emitted = True
-                    if len(state.candidate_audio) >= self._gate2_window_bytes:
-                        if not state.gate2_checked:
-                            events.append(
-                                BargeInEvent(
-                                    kind="gate2_check",
-                                    timestamp_ms=timestamp_ms,
-                                    vad_score=vad_score,
-                                )
-                            )
-                            state.gate2_checked = True
-                        speech_score = self._speech_score(bytes(state.candidate_audio[-self._gate2_window_bytes :]))
-                        if speech_score >= self.settings.barge_in_speech_threshold:
-                            captured = bytes(state.candidate_audio)
-                            self._clear_candidate(state)
-                            events.append(
-                                BargeInEvent(
-                                    kind="interrupt",
-                                    timestamp_ms=timestamp_ms,
-                                    vad_score=vad_score,
-                                    speech_score=speech_score,
-                                    captured_audio=captured,
-                                )
-                            )
-                            break
-                        if not state.gate2_rejected_emitted:
-                            events.append(
-                                BargeInEvent(
-                                    kind="gate2_rejected",
-                                    timestamp_ms=timestamp_ms,
-                                    vad_score=vad_score,
-                                    speech_score=speech_score,
-                                )
-                            )
-                            state.gate2_rejected_emitted = True
-
-                if state.candidate_active and state.negative_frames >= self.settings.barge_in_negative_frames_required:
+                    )
                     self._clear_candidate(state)
-                    state.positive_frames = 0
+                    continue
 
-            return BargeInProcessResult(events, filtered_audio)
+                if len(state.candidate_audio) < self._confirm_window_bytes:
+                    continue
+
+                average_score = sum(state.candidate_scores) / max(1, len(state.candidate_scores))
+                if average_score >= self.settings.barge_in_speech_threshold:
+                    trailing_audio = bytes(state.frame_buffer)
+                    captured_audio = bytes(state.candidate_audio)
+                    self._clear_candidate(state)
+                    state.frame_buffer.clear()
+                    events.append(
+                        BargeInEvent(
+                            kind="interrupt",
+                            timestamp_ms=timestamp_ms,
+                            vad_score=vad_score,
+                            speech_score=average_score,
+                            captured_audio=captured_audio,
+                            trailing_audio=trailing_audio,
+                        )
+                    )
+                    break
+
+            return BargeInProcessResult(events, audio_bytes)
 
     def _clear_candidate(self, state: _SessionState) -> None:
         state.candidate_audio.clear()
+        state.candidate_scores.clear()
         state.positive_frames = 0
         state.negative_frames = 0
         state.candidate_active = False
         state.candidate_emitted = False
-        state.gate2_checked = False
-        state.gate2_rejected_emitted = False
 
-    def _vad_score(self, audio_bytes: bytes) -> float:
-        model = self._ensure_silero_model()
-        if model is None:
-            return self._heuristic_vad_score(audio_bytes)
+    def _register_negative_frame(self, state: _SessionState) -> None:
+        state.negative_frames += 1
+        if not state.candidate_active:
+            state.positive_frames = 0
 
-        torch = self._get_torch()
-        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        waveform = torch.from_numpy(pcm)
-        with torch.inference_mode():
-            score = model(waveform, 16_000)
-        if hasattr(score, "item"):
-            return float(score.item())
-        return float(score)
+    def _vad_score(self, session_id: str, audio_bytes: bytes) -> float:
+        return self._vad_service.score_pcm16(audio_bytes, stream_key=self._stream_key(session_id))
 
-    def _speech_score(self, audio_bytes: bytes) -> float:
-        yamnet_score = self._yamnet_speech_score(audio_bytes)
-        if yamnet_score is not None:
-            return yamnet_score
-
-        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        if pcm.size == 0:
-            return 0.0
-
-        rms = float(np.sqrt(np.mean(np.square(pcm))) + 1e-8)
-        if rms < 0.008:
-            return 0.0
-
-        zero_crossings = np.abs(np.diff(np.signbit(pcm))).mean()
-        frame_size = 320
-        frame_count = max(1, pcm.size // frame_size)
-        frames = pcm[: frame_count * frame_size].reshape(frame_count, frame_size)
-        frame_rms = np.sqrt(np.mean(np.square(frames), axis=1) + 1e-8)
-        voiced_ratio = float(np.mean(frame_rms > max(0.01, rms * 0.45)))
-
-        spectrum = np.fft.rfft(pcm)
-        magnitude = np.abs(spectrum) + 1e-8
-        flatness = float(np.exp(np.mean(np.log(magnitude))) / np.mean(magnitude))
-
-        score = 0.0
-        score += min(0.35, max(0.0, (rms - 0.008) * 10))
-        score += 0.25 if 0.02 <= zero_crossings <= 0.22 else 0.05
-        score += min(0.3, voiced_ratio * 0.35)
-        score += 0.2 if flatness < 0.55 else 0.05
-        return max(0.0, min(1.0, score))
-
-    def _yamnet_speech_score(self, audio_bytes: bytes) -> float | None:
-        session = self._ensure_yamnet_session()
-        if session is None or self._yamnet_input_name is None or not self._yamnet_speech_indexes:
-            return None
-
-        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        if pcm.size == 0:
-            return 0.0
-
-        try:
-            outputs = session.run(None, {self._yamnet_input_name: pcm})
-        except Exception:
-            self._yamnet_failed = True
-            self._yamnet_session = None
-            return None
-
-        scores = outputs[0]
-        if scores.ndim != 2 or scores.shape[1] <= max(self._yamnet_speech_indexes):
-            return None
-        speech_scores = scores[:, self._yamnet_speech_indexes]
-        return float(np.max(speech_scores))
-
-    def _heuristic_vad_score(self, audio_bytes: bytes) -> float:
-        pcm = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        if pcm.size == 0:
-            return 0.0
-        rms = float(np.sqrt(np.mean(np.square(pcm))) + 1e-8)
-        peak = float(np.max(np.abs(pcm)) + 1e-8)
-        zcr = float(np.abs(np.diff(np.signbit(pcm))).mean())
-        score = (min(1.0, rms / 0.04) * 0.65) + (min(1.0, peak / 0.2) * 0.2)
-        if 0.01 <= zcr <= 0.28:
-            score += 0.15
-        return max(0.0, min(1.0, score))
-
-    def _ensure_silero_model(self):
-        if self._silero_model is not None:
-            return self._silero_model
-        if self._silero_failed:
-            return None
-
-        with self._lock:
-            if self._silero_model is not None:
-                return self._silero_model
-            if self._silero_failed:
-                return None
-            try:
-                torch = self._get_torch()
-                model, _ = torch.hub.load(
-                    "snakers4/silero-vad",
-                    "silero_vad",
-                    trust_repo=True,
-                    onnx=False,
-                )
-                self._silero_model = model
-            except Exception:
-                self._silero_failed = True
-                self._silero_model = None
-        return self._silero_model
-
-    def _ensure_yamnet_session(self):
-        if self._yamnet_session is not None:
-            return self._yamnet_session
-        if self._yamnet_failed:
-            return None
-
-        with self._lock:
-            if self._yamnet_session is not None:
-                return self._yamnet_session
-            if self._yamnet_failed:
-                return None
-            try:
-                ort = self._get_onnxruntime()
-                hf_hub_download = self._get_hf_hub_download()
-                model_path = hf_hub_download("jafet21/yamnetonnx", "yamnet.onnx")
-                class_map_path = hf_hub_download("jafet21/yamnetonnx", "yamnet_class_map.csv")
-                session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
-                self._yamnet_session = session
-                self._yamnet_input_name = session.get_inputs()[0].name
-                self._yamnet_speech_indexes = self._load_yamnet_speech_indexes(class_map_path)
-                if not self._yamnet_speech_indexes:
-                    self._yamnet_failed = True
-                    self._yamnet_session = None
-            except Exception:
-                self._yamnet_failed = True
-                self._yamnet_session = None
-        return self._yamnet_session
-
-    def _load_yamnet_speech_indexes(self, class_map_path: str) -> list[int]:
-        speech_keywords = (
-            "speech",
-            "conversation",
-            "narration",
-            "monologue",
-            "babbling",
-            "shout",
-            "bellow",
-            "whoop",
-            "yell",
-            "whisper",
-            "scream",
-        )
-        indexes: list[int] = []
-        with open(class_map_path, newline="", encoding="utf-8") as csv_file:
-            reader = csv.reader(csv_file)
-            next(reader, None)
-            for row in reader:
-                if len(row) < 3:
-                    continue
-                label = row[2].strip().lower()
-                if any(keyword in label for keyword in speech_keywords):
-                    indexes.append(int(row[0]))
-        return indexes
-
-    def _get_torch(self):
-        if self._torch is None:
-            import torch
-
-            self._torch = torch
-        return self._torch
-
-    def _get_onnxruntime(self):
-        if self._onnxruntime is None:
-            import onnxruntime
-
-            self._onnxruntime = onnxruntime
-        return self._onnxruntime
-
-    def _get_hf_hub_download(self):
-        if self._hf_hub_download is None:
-            from huggingface_hub import hf_hub_download
-
-            self._hf_hub_download = hf_hub_download
-        return self._hf_hub_download
+    def _stream_key(self, session_id: str) -> str:
+        return f"barge_in:{session_id}"
