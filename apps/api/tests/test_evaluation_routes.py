@@ -50,6 +50,7 @@ async def test_create_replay_evaluation_builds_run_items(tmp_path):
             topic="general",
             prompt=user_turn.content,
             response=response_turn.content,
+            expected_response=response_turn.content,
             decision="handoff",
             approved="approved",
             label=["policy_risk"],
@@ -66,7 +67,11 @@ async def test_create_replay_evaluation_builds_run_items(tmp_path):
                 policy_risk="high",
                 uncertainty_risk="low",
                 risk_labels=["policy_risk"],
-                raw_payload={},
+                raw_payload={
+                    "manual_quality_score": 1,
+                    "manual_policy_score": 3,
+                    "manual_uncertainty_score": 2,
+                },
             )
         )
         await db.commit()
@@ -81,9 +86,13 @@ async def test_create_replay_evaluation_builds_run_items(tmp_path):
         assert run.case_count == 1
         assert run.match_count == 1
         assert run.accuracy == 1.0
+        assert run.summary_json["routing_accuracy"] == 1.0
+        assert run.summary_json["answer_quality_avg"] == 1.0
+        assert run.summary_json["risk_score_accuracy"] == 1.0
         assert len(run.items) == 1
         assert run.items[0].expected_decision == "handoff"
         assert run.items[0].predicted_decision == "handoff"
+        assert run.items[0].details_json["answer_quality_label"] == "high"
 
         runs = await list_evaluation_runs(limit=10, db=db)
         assert len(runs) == 1

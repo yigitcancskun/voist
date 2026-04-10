@@ -36,6 +36,16 @@ class FailingLLMService:
         return "Talebinizi aldım. Hemen kontrol ediyorum."
 
 
+class EscalatingLLMService:
+    async def stream_response(self, transcript: str, context: str):
+        for token in ["Anladım, ", "sizi ", "hemen ", "ilgili ", "insan ", "temsilcisine ", "aktarıyorum."]:
+            await asyncio.sleep(0)
+            yield token
+
+    def fallback_response(self, transcript: str) -> str:
+        return "Anladım, sizi hemen ilgili insan temsilcisine aktarıyorum."
+
+
 class FakeAudioStorage:
     async def persist_wav(self, *args, **kwargs):
         return None
@@ -216,3 +226,58 @@ async def test_orchestrator_persists_handoff_case_for_direct_escalation():
     assert assessments[0].policy_risk == "high"
     assert "escalation_request" in assessments[0].risk_labels
     assert any(event.type == "handoff.triggered" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_converts_llm_handoff_phrase_into_system_handoff():
+    orchestrator = SessionOrchestrator(
+        llm_service=EscalatingLLMService(),
+        retrieval_service=FakeRetrievalService(),
+        tts_service=TTSSimulator(),
+        handoff_service=HandoffService(Settings(), toxicity_classifier=FakeToxicityClassifier()),
+        audio_storage=FakeAudioStorage(),
+        vector_store=FakeVectorStore(),
+    )
+    session = CallSession(id="test-session", consecutive_system_errors=0, low_confidence_stt_count=0)
+    events: list[OutboundEvent] = []
+
+    async def publish(event: OutboundEvent) -> None:
+        events.append(event)
+
+    class FakeAsyncSession:
+        def __init__(self):
+            self.values = []
+            self.next_id = 1
+
+        def add(self, value):
+            self.values.append(value)
+            return None
+
+        async def flush(self):
+            for value in self.values:
+                if getattr(value, "id", None) is None:
+                    value.id = self.next_id
+                    self.next_id += 1
+                if getattr(value, "created_at", None) is None:
+                    value.created_at = datetime.now(UTC)
+            return None
+
+    db = FakeAsyncSession()
+    await orchestrator.handle_transcript_final(
+        db=db,
+        session=session,
+        transcript="hayir ben emememis hizmetlerine bagli",
+        stt_confidence=0.42,
+        publish=publish,
+    )
+
+    assert any(event.type == "handoff.triggered" for event in events)
+    assert all(event.type != "main.response" for event in events)
+    decision_cases = [value for value in db.values if isinstance(value, DecisionCase)]
+    assessments = [value for value in db.values if isinstance(value, DecisionAssessment)]
+    assert len(decision_cases) == 1
+    assert decision_cases[0].decision == "handoff"
+    assert decision_cases[0].response.startswith("Tamam, sizi canlı temsilciye aktarıyorum")
+    assert len(assessments) == 1
+    assert assessments[0].decision == "handoff"
+    assert assessments[0].summary_reason == "Assistant response proposed human handoff."

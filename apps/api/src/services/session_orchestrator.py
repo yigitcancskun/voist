@@ -3,6 +3,7 @@ import base64
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -184,7 +185,7 @@ class SessionOrchestrator:
 
         playback_token = self.begin_response_cycle(session.id)
         logger.info("relay.start call_id=%s", session.id)
-        main_task = asyncio.create_task(self._run_main_route(db, session, transcript, publish, playback_token))
+        main_task = asyncio.create_task(self._run_main_route(db, session, transcript, user_turn, publish, playback_token))
         assistant_turn: CallTurn | None = None
 
         try:
@@ -265,6 +266,7 @@ class SessionOrchestrator:
         db: AsyncSession,
         session: CallSession,
         transcript: str,
+        user_turn: CallTurn,
         publish: EventPublisher,
         playback_token: str,
     ) -> CallTurn | None:
@@ -306,6 +308,18 @@ class SessionOrchestrator:
                 first_token_ms = (time.perf_counter() - started) * 1000
                 session.avg_main_latency_ms = first_token_ms
         response_text = sanitize_voice_text(response_text)
+        response_handoff_decision = self._evaluate_assistant_handoff_response(response_text)
+        if response_handoff_decision.triggered:
+            await self._trigger_handoff(
+                db,
+                session,
+                user_turn,
+                response_handoff_decision.reason or "Assistant proposed human handoff",
+                publish,
+                handoff_decision=response_handoff_decision,
+            )
+            self._active_main_tasks.pop(session.id, None)
+            return None
         utterance = await self.tts_service.synthesize(response_text, route="main")
         if not self.is_token_active(session.id, playback_token):
             return None
@@ -376,6 +390,17 @@ class SessionOrchestrator:
         )
         self._active_main_tasks.pop(session.id, None)
         return assistant_turn
+
+    def _evaluate_assistant_handoff_response(self, response_text: str) -> HandoffDecision:
+        decision = self.handoff_service.evaluate(response_text)
+        if not decision.triggered:
+            return decision
+        if decision.summary_reason == "Customer requested human escalation.":
+            return replace(
+                decision,
+                summary_reason="Assistant response proposed human handoff.",
+            )
+        return decision
 
     async def _trigger_handoff(
         self,

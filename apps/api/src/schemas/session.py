@@ -15,6 +15,7 @@ class SessionSummary(BaseModel):
 
 
 class TurnRead(BaseModel):
+    id: int
     role: TurnRole
     content: str
     route: str | None = None
@@ -91,6 +92,25 @@ class DecisionCaseUpdateBody(BaseModel):
     reviewer: str | None = None
     notes: str | None = None
     topic: str | None = None
+    manual_quality_score: int | None = Field(default=None, ge=1, le=3)
+    manual_policy_score: int | None = Field(default=None, ge=1, le=3)
+    manual_uncertainty_score: int | None = Field(default=None, ge=1, le=3)
+
+
+class DecisionCaseCreateBody(BaseModel):
+    session_id: str
+    prompt: str
+    response: str
+    expected_response: str = ""
+    reviewer: str = ""
+    notes: str = ""
+    topic: str = "general"
+    approved: str = "pending"
+    label: list[str] = []
+    decision: str = "respond"
+    manual_quality_score: int | None = Field(default=None, ge=1, le=3)
+    manual_policy_score: int | None = Field(default=None, ge=1, le=3)
+    manual_uncertainty_score: int | None = Field(default=None, ge=1, le=3)
 
 
 class ExportBatchItemRead(BaseModel):

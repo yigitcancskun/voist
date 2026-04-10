@@ -20,6 +20,9 @@ class SpeechSegmentResult:
     active_audio: bytes = b""
     completed_segments: list[bytes] = field(default_factory=list)
     speech_active: bool = False
+    interrupt_detected: bool = False
+    interrupt_audio: bytes = b""
+    interrupt_score: float | None = None
 
 
 @dataclass(slots=True)
@@ -28,6 +31,7 @@ class _SegmentSessionState:
     pre_roll_buffer: bytearray = field(default_factory=bytearray)
     candidate_buffer: bytearray = field(default_factory=bytearray)
     segment_buffer: bytearray = field(default_factory=bytearray)
+    recent_audio_buffer: bytearray = field(default_factory=bytearray)
     positive_frames: int = 0
     silence_frames: int = 0
     speech_active: bool = False
@@ -247,6 +251,7 @@ class SpeechSegmenter:
         self._frame_bytes = int(settings.silero_vad_frame_ms * SAMPLE_RATE / 1000) * 2
         self._pre_roll_bytes = int(settings.silero_vad_pre_roll_ms * SAMPLE_RATE / 1000) * 2
         self._min_silence_frames = max(1, settings.silero_vad_min_silence_ms // settings.silero_vad_frame_ms)
+        self._recent_audio_bytes = max(self._pre_roll_bytes, int(settings.barge_in_pre_roll_ms * SAMPLE_RATE / 1000) * 2)
 
     def reset_session(self, session_id: str) -> None:
         with self._lock:
@@ -260,10 +265,18 @@ class SpeechSegmenter:
             state.pre_roll_buffer.clear()
             state.candidate_buffer.clear()
             state.segment_buffer = bytearray(audio_bytes)
+            state.recent_audio_buffer = bytearray(audio_bytes[-self._recent_audio_bytes :])
             state.positive_frames = 0
             state.silence_frames = 0
             state.speech_active = True
             return bytes(state.segment_buffer)
+
+    def take_recent_audio(self, session_id: str) -> bytes:
+        with self._lock:
+            state = self._sessions.get(session_id)
+            if state is None or not state.recent_audio_buffer:
+                return b""
+            return bytes(state.recent_audio_buffer)
 
     def force_finalize(self, session_id: str) -> bytes | None:
         with self._lock:
@@ -274,7 +287,7 @@ class SpeechSegmenter:
             self._sessions.pop(session_id, None)
             return finalized
 
-    def process_chunk(self, session_id: str, audio_bytes: bytes) -> SpeechSegmentResult:
+    def process_chunk(self, session_id: str, audio_bytes: bytes, *, agent_speaking: bool = False) -> SpeechSegmentResult:
         if not audio_bytes:
             return SpeechSegmentResult()
         if not self.settings.silero_vad_enabled:
@@ -283,7 +296,13 @@ class SpeechSegmenter:
         with self._lock:
             state = self._sessions.setdefault(session_id, _SegmentSessionState())
             state.frame_buffer.extend(audio_bytes)
+            state.recent_audio_buffer.extend(audio_bytes)
+            if len(state.recent_audio_buffer) > self._recent_audio_bytes:
+                del state.recent_audio_buffer[:-self._recent_audio_bytes]
             completed_segments: list[bytes] = []
+            interrupt_detected = False
+            interrupt_audio = b""
+            interrupt_score: float | None = None
 
             while len(state.frame_buffer) >= self._frame_bytes:
                 frame = bytes(state.frame_buffer[: self._frame_bytes])
@@ -316,6 +335,10 @@ class SpeechSegmenter:
                         state.silence_frames = 0
                         state.segment_buffer = bytearray(state.pre_roll_buffer)
                         state.segment_buffer.extend(state.candidate_buffer)
+                        if agent_speaking:
+                            interrupt_detected = True
+                            interrupt_audio = bytes(state.segment_buffer)
+                            interrupt_score = score
                         state.candidate_buffer.clear()
                 else:
                     state.positive_frames = 0
@@ -325,6 +348,9 @@ class SpeechSegmenter:
                 active_audio=bytes(state.segment_buffer),
                 completed_segments=completed_segments,
                 speech_active=state.speech_active,
+                interrupt_detected=interrupt_detected,
+                interrupt_audio=interrupt_audio,
+                interrupt_score=interrupt_score,
             )
 
     def _reset_state(self, state: _SegmentSessionState) -> None:

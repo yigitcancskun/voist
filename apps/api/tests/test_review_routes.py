@@ -3,12 +3,12 @@ from datetime import UTC, datetime
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from src.api.routes import list_review_cases, update_review_case
+from src.api.routes import create_review_case, list_review_cases, update_review_case
 from src.db.base import Base
 from src.models.call import CallSession, CallTurn
 from src.models.decision import DecisionAssessment, DecisionCase
 from src.models.enums import TurnRole
-from src.schemas.session import DecisionCaseUpdateBody
+from src.schemas.session import DecisionCaseCreateBody, DecisionCaseUpdateBody
 
 
 @pytest.mark.asyncio
@@ -81,6 +81,9 @@ async def test_review_routes_list_and_update_cases(tmp_path):
                 notes="Safe to include in training set.",
                 expected_response="Önce kartınızı bloke edin, ardından resmi kanaldan yenisini talep edin.",
                 label=["approved_for_training", "safe"],
+                manual_quality_score=2,
+                manual_policy_score=3,
+                manual_uncertainty_score=1,
             ),
             db=db,
         )
@@ -88,5 +91,30 @@ async def test_review_routes_list_and_update_cases(tmp_path):
         assert updated.reviewer == "ml-operator"
         assert updated.label == ["approved_for_training", "safe"]
         assert updated.expected_response.startswith("Önce kartınızı bloke edin")
+        assert updated.assessments[0].quality_risk == "medium"
+        assert updated.assessments[0].policy_risk == "high"
+        assert updated.assessments[0].uncertainty_risk == "low"
+        assert updated.assessments[0].raw_payload["manual_quality_score"] == 2
+
+        created = await create_review_case(
+            body=DecisionCaseCreateBody(
+                session_id=session.id,
+                prompt="Kartımı kaybettim, ne yapmalıyım?",
+                response="Kartınızı hemen uygulamadan kapatın.",
+                expected_response="Kartı kapatıp yeni kart başvurusu yönlendirmesi verilmeliydi.",
+                reviewer="rtc-operator",
+                notes="Live chat uzerinden isaretlendi.",
+                topic="lost_card",
+                label=["needs_edit"],
+                manual_quality_score=3,
+                manual_policy_score=2,
+                manual_uncertainty_score=1,
+            ),
+            db=db,
+        )
+        assert created.source == "rtc_live_chat_review"
+        assert created.reviewer == "rtc-operator"
+        assert created.expected_response.startswith("Kartı kapatıp")
+        assert created.assessments[0].quality_risk == "high"
 
     await engine.dispose()

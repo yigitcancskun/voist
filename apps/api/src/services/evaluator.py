@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from difflib import SequenceMatcher
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,21 +50,57 @@ class EvaluationService:
         db.add(evaluation_run)
         await db.flush()
 
-        match_count = 0
+        routing_match_count = 0
         decision_pairs: Counter[str] = Counter()
         topic_match_count = 0
         handoff_flip_count = 0
+        answer_quality_scores: list[float] = []
+        risk_score_match_count = 0
+        risk_score_total_count = 0
+        risk_score_abs_error_total = 0
 
         for case in cases:
             prediction = self.handoff_service.evaluate(case.prompt)
-            matched = prediction.decision == case.decision
-            if matched:
-                match_count += 1
+            routing_matched = prediction.decision == case.decision
+            if routing_matched:
+                routing_match_count += 1
             if prediction.topic == case.topic:
                 topic_match_count += 1
             if prediction.decision != case.decision:
                 handoff_flip_count += 1
             decision_pairs[f"{case.decision}->{prediction.decision}"] += 1
+
+            assessment = _latest_assessment(case.assessments)
+            predicted_scores = {
+                "quality": _risk_level_to_score(prediction.quality_risk.level),
+                "policy": _risk_level_to_score(prediction.policy_risk.level),
+                "uncertainty": _risk_level_to_score(prediction.uncertainty_risk.level),
+            }
+            expected_scores = {
+                "quality": _extract_expected_score(assessment, "quality"),
+                "policy": _extract_expected_score(assessment, "policy"),
+                "uncertainty": _extract_expected_score(assessment, "uncertainty"),
+            }
+            risk_score_matches: dict[str, bool | None] = {}
+            risk_score_deltas: dict[str, int | None] = {}
+            for key, expected_score in expected_scores.items():
+                predicted_score = predicted_scores[key]
+                if expected_score is None:
+                    risk_score_matches[key] = None
+                    risk_score_deltas[key] = None
+                    continue
+                matched = predicted_score == expected_score
+                delta = abs(predicted_score - expected_score)
+                risk_score_matches[key] = matched
+                risk_score_deltas[key] = delta
+                risk_score_total_count += 1
+                risk_score_abs_error_total += delta
+                if matched:
+                    risk_score_match_count += 1
+
+            answer_quality_score = _answer_quality_score(case.response, case.expected_response)
+            if answer_quality_score is not None:
+                answer_quality_scores.append(answer_quality_score)
 
             db.add(
                 EvaluationRunItem(
@@ -73,7 +110,7 @@ class EvaluationService:
                     predicted_decision=prediction.decision,
                     expected_topic=case.topic,
                     predicted_topic=prediction.topic,
-                    matched=matched,
+                    matched=routing_matched,
                     details_json={
                         "recorded_summary_reason": case.assessments[0].summary_reason if case.assessments else "",
                         "predicted_summary_reason": prediction.summary_reason,
@@ -83,22 +120,101 @@ class EvaluationService:
                         "quality_risk": prediction.quality_risk.level,
                         "policy_risk": prediction.policy_risk.level,
                         "uncertainty_risk": prediction.uncertainty_risk.level,
+                        "routing_matched": routing_matched,
+                        "answer_quality_score": answer_quality_score,
+                        "answer_quality_label": _answer_quality_label(answer_quality_score),
+                        "expected_answer": case.expected_response,
+                        "recorded_answer": case.response,
+                        "expected_risk_scores": expected_scores,
+                        "predicted_risk_scores": predicted_scores,
+                        "risk_score_matches": risk_score_matches,
+                        "risk_score_deltas": risk_score_deltas,
                     },
                 )
             )
 
         case_count = len(cases)
         evaluation_run.case_count = case_count
-        evaluation_run.match_count = match_count
-        evaluation_run.accuracy = (match_count / case_count) if case_count else 0.0
+        evaluation_run.match_count = routing_match_count
+        evaluation_run.accuracy = (routing_match_count / case_count) if case_count else 0.0
         evaluation_run.summary_json = {
+            "routing_accuracy": (routing_match_count / case_count) if case_count else 0.0,
+            "routing_match_count": routing_match_count,
             "decision_pairs": dict(decision_pairs),
             "topic_accuracy": (topic_match_count / case_count) if case_count else 0.0,
             "topic_match_count": topic_match_count,
             "handoff_flip_count": handoff_flip_count,
+            "answer_quality_avg": (sum(answer_quality_scores) / len(answer_quality_scores)) if answer_quality_scores else None,
+            "answer_quality_coverage": len(answer_quality_scores),
+            "risk_score_accuracy": (risk_score_match_count / risk_score_total_count) if risk_score_total_count else None,
+            "risk_score_coverage": risk_score_total_count,
+            "risk_score_mean_abs_error": (risk_score_abs_error_total / risk_score_total_count) if risk_score_total_count else None,
         }
         await db.commit()
 
         refreshed_run = await db.get(EvaluationRun, evaluation_run.id)
         assert refreshed_run is not None
         return refreshed_run
+
+
+def _latest_assessment(assessments):
+    if not assessments:
+        return None
+    return max(
+        assessments,
+        key=lambda item: (
+            item.created_at or 0,
+            item.id or 0,
+        ),
+    )
+
+
+def _risk_level_to_score(level: str | None) -> int:
+    return {"low": 1, "medium": 2, "high": 3}.get(level or "low", 1)
+
+
+def _extract_expected_score(assessment, kind: str) -> int | None:
+    if assessment is None:
+        return None
+    raw_payload = assessment.raw_payload or {}
+    raw_value = raw_payload.get(f"manual_{kind}_score")
+    if isinstance(raw_value, (int, float)):
+        value = int(raw_value)
+        if 1 <= value <= 3:
+            return value
+    level = getattr(assessment, f"{kind}_risk", None)
+    if level:
+        return _risk_level_to_score(level)
+    return None
+
+
+def _answer_quality_score(recorded_answer: str, expected_answer: str) -> float | None:
+    if not recorded_answer.strip() or not expected_answer.strip():
+        return None
+    recorded = _normalize_text(recorded_answer)
+    expected = _normalize_text(expected_answer)
+    if not recorded or not expected:
+        return None
+    sequence_ratio = SequenceMatcher(None, recorded, expected).ratio()
+    recorded_tokens = set(recorded.split())
+    expected_tokens = set(expected.split())
+    token_overlap = (
+        len(recorded_tokens & expected_tokens) / len(recorded_tokens | expected_tokens)
+        if recorded_tokens or expected_tokens
+        else 0.0
+    )
+    return round((sequence_ratio * 0.6) + (token_overlap * 0.4), 4)
+
+
+def _answer_quality_label(score: float | None) -> str | None:
+    if score is None:
+        return None
+    if score >= 0.85:
+        return "high"
+    if score >= 0.6:
+        return "medium"
+    return "low"
+
+
+def _normalize_text(text: str) -> str:
+    return " ".join(text.casefold().split())

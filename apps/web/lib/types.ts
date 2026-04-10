@@ -37,6 +37,7 @@ export type DecisionCase = {
 };
 
 export type Turn = {
+  id: number;
   role: string;
   content: string;
   route: string | null;
@@ -45,6 +46,7 @@ export type Turn = {
 
 export type LiveWorkspaceTurn = Turn & {
   id: string;
+  source_turn_id?: number | null;
   status?: "partial" | "streaming" | "final";
   latency_ms?: number | null;
   phase_label?: string | null;
@@ -82,6 +84,25 @@ export type ReviewCaseUpdatePayload = {
   reviewer?: string;
   notes?: string;
   topic?: string;
+  manual_quality_score?: number;
+  manual_policy_score?: number;
+  manual_uncertainty_score?: number;
+};
+
+export type ReviewCaseCreatePayload = {
+  session_id: string;
+  prompt: string;
+  response: string;
+  expected_response?: string;
+  reviewer?: string;
+  notes?: string;
+  topic?: string;
+  approved?: string;
+  label?: string[];
+  decision?: string;
+  manual_quality_score?: number;
+  manual_policy_score?: number;
+  manual_uncertainty_score?: number;
 };
 
 export type ExportBatchItem = {

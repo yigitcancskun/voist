@@ -52,7 +52,6 @@ class LiveSessionService:
             self.partial_transcript_at[session.id] = 0.0
             self.last_final_transcript_signature[session.id] = ""
             self.last_final_transcript_at[session.id] = 0.0
-            self.container.barge_in.reset_session(session.id)
             logger.info("session.start call_id=%s", session.id)
             await publish(
                 OutboundEvent(
@@ -72,57 +71,47 @@ class LiveSessionService:
 
             agent_speaking = self.container.orchestrator.is_agent_speaking(session.id)
             interrupt_confirmed = False
-            trailing_audio = b""
-            filtered_audio = audio_bytes
-            if self.container.settings.barge_in_enabled:
-                result = self.container.barge_in.process_chunk(
-                    session.id,
-                    audio_bytes,
-                    agent_speaking=agent_speaking,
-                    timestamp_ms=int(time.time() * 1000),
+            segment_result = self.container.speech_segmenter.process_chunk(
+                session.id,
+                audio_bytes,
+                agent_speaking=agent_speaking and self.container.settings.barge_in_enabled,
+            )
+            if segment_result.interrupt_detected:
+                interrupt_confirmed = True
+                playback_token = self.container.orchestrator.interrupt_response(session.id)
+                self.container.rtc_service.interrupt_playback(session.id)
+                self.audio_buffers[session.id] = bytearray(segment_result.active_audio)
+                self.raw_audio_buffers[session.id] = bytearray(segment_result.active_audio)
+                self.partial_transcript_text[session.id] = ""
+                self.partial_transcript_bytes[session.id] = 0
+                self.partial_transcript_at[session.id] = 0.0
+                await publish(
+                    OutboundEvent(
+                        type="barge_in.telemetry",
+                        session_id=session.id,
+                        payload={
+                            "stage": "interrupt_confirmed",
+                            "timestamp_ms": int(time.time() * 1000),
+                            "vad_score": segment_result.interrupt_score,
+                            "speech_score": segment_result.interrupt_score,
+                        },
+                    )
                 )
-                filtered_audio = result.filtered_audio
-                for event in result.events:
-                    await self._publish_barge_in(session.id, event, publish)
-                    if event.kind == "candidate":
-                        await publish(
-                            OutboundEvent(
-                                type="system.interrupt_candidate",
-                                session_id=session.id,
-                                payload={
-                                    "timestamp_ms": event.timestamp_ms,
-                                    "vad_score": event.vad_score,
-                                },
-                            )
-                        )
-                    elif event.kind == "interrupt":
-                        interrupt_confirmed = True
-                        trailing_audio = event.trailing_audio
-                        playback_token = self.container.orchestrator.interrupt_response(session.id)
-                        self.container.rtc_service.interrupt_playback(session.id)
-                        seeded_audio = self.container.speech_segmenter.force_start(session.id, event.captured_audio)
-                        self.audio_buffers[session.id] = bytearray(seeded_audio)
-                        self.raw_audio_buffers[session.id] = bytearray(seeded_audio)
-                        self.partial_transcript_text[session.id] = ""
-                        self.partial_transcript_bytes[session.id] = 0
-                        self.partial_transcript_at[session.id] = 0.0
-                        await publish(
-                            OutboundEvent(
-                                type="system.interrupt",
-                                session_id=session.id,
-                                payload={
-                                    "timestamp_ms": event.timestamp_ms,
-                                    "reason": "speech_barge_in",
-                                    "speech_score": event.speech_score,
-                                    "playback_token": playback_token,
-                                },
-                            )
-                        )
+                await publish(
+                    OutboundEvent(
+                        type="system.interrupt",
+                        session_id=session.id,
+                        payload={
+                            "timestamp_ms": int(time.time() * 1000),
+                            "reason": "vad_speech_start",
+                            "speech_score": segment_result.interrupt_score,
+                            "playback_token": playback_token,
+                        },
+                    )
+                )
 
             partial_text = ""
             if not agent_speaking or interrupt_confirmed:
-                post_interrupt_audio = trailing_audio if interrupt_confirmed and trailing_audio else filtered_audio
-                segment_result = self.container.speech_segmenter.process_chunk(session.id, post_interrupt_audio)
                 self.audio_buffers[session.id] = bytearray(segment_result.active_audio)
                 self.raw_audio_buffers[session.id] = bytearray(segment_result.active_audio)
                 completed_segments.extend(segment_result.completed_segments)
@@ -251,19 +240,17 @@ class LiveSessionService:
             self.last_final_transcript_signature[session.id] = _normalize_transcript_signature(segment.text)
             self.last_final_transcript_at[session.id] = time.monotonic()
             self._reset_buffers(session.id)
-            self.container.barge_in.reset_session(session.id)
             self.container.speech_segmenter.reset_session(session.id)
             await db.commit()
 
     async def playback_started(self, session_id: str, playback_token: str) -> None:
         self._reset_buffers(session_id)
-        self.container.barge_in.reset_session(session_id)
         self.container.speech_segmenter.reset_session(session_id)
         self.container.orchestrator.mark_playback_started(session_id, playback_token)
 
     async def playback_finished(self, session_id: str, playback_token: str) -> None:
         self.container.orchestrator.mark_playback_finished(session_id, playback_token)
-        carryover_audio = self.container.barge_in.take_recent_audio(session_id)
+        carryover_audio = self.container.speech_segmenter.take_recent_audio(session_id)
         self._reset_buffers(session_id)
         self.container.speech_segmenter.reset_session(session_id)
         if carryover_audio and self._has_speech_energy(carryover_audio):
@@ -291,7 +278,6 @@ class LiveSessionService:
             session.ended_at = datetime.utcnow()
             await db.commit()
             self._reset_buffers(session.id)
-            self.container.barge_in.reset_session(session.id)
             self.container.speech_segmenter.reset_session(session.id)
             self.last_final_transcript_signature.pop(session.id, None)
             self.last_final_transcript_at.pop(session.id, None)

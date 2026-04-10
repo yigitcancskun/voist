@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     qdrant_rag_collection: str = "rag_documents"
     qdrant_conversation_collection: str = "conversation_turns"
 
-    barge_in_enabled: bool = True
+    barge_in_enabled: bool = False
     barge_in_ring_buffer_ms: int = 420
     barge_in_pre_roll_ms: int = 180
     barge_in_vad_frame_ms: int = 20

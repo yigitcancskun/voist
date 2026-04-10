@@ -95,30 +95,58 @@ export function ExportsWorkspace({
 
   return (
     <div className="w-full min-w-0 space-y-6">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-        <div className="space-y-2">
-          <div className="inline-flex items-center gap-2 rounded-full border border-border/70 bg-card/85 px-3 py-1 text-xs font-medium text-muted-foreground shadow-sm">
-            <HugeiconsIcon icon={FileExportIcon} strokeWidth={1.8} className="size-4 text-primary" />
-            Export Pipeline
+      <div className="space-y-5 rounded-[28px] border border-slate-300 bg-slate-100/90 p-5 shadow-sm">
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-2">
+            <div className="inline-flex items-center gap-2 rounded-full border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-700 shadow-sm">
+              <HugeiconsIcon icon={FileExportIcon} strokeWidth={1.8} className="size-4 text-slate-900" />
+              Export Pipeline
+            </div>
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight text-slate-950">SFT export workspace</h1>
+              <p className="text-sm text-slate-700">
+                Approved decision case’leri training-ready SFT formatında paketle, indir ve lineage geçmişini takip et.
+              </p>
+            </div>
           </div>
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">SFT export workspace</h1>
-            <p className="text-sm text-muted-foreground">
-              Approved decision case’leri training-ready SFT formatında paketle, indir ve lineage geçmişini takip et.
-            </p>
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+            <Button
+              type="button"
+              onClick={createExport}
+              disabled={isExporting || approvedCases.length === 0}
+              className="bg-slate-950 text-white hover:bg-slate-800"
+            >
+              <HugeiconsIcon icon={FileExportIcon} strokeWidth={1.8} className="size-4" />
+              {isExporting ? "Exporting..." : `Create SFT batch (${approvedCases.length})`}
+            </Button>
+            <Button asChild type="button" variant="outline" className="border-slate-300 bg-white text-slate-900">
+              <Link href={"/review" as Route}>
+                Back to review
+                <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.8} className="size-4" />
+              </Link>
+            </Button>
           </div>
         </div>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-          <Button type="button" onClick={createExport} disabled={isExporting || approvedCases.length === 0}>
-            <HugeiconsIcon icon={FileExportIcon} strokeWidth={1.8} className="size-4" />
-            {isExporting ? "Exporting..." : `Create SFT batch (${approvedCases.length})`}
-          </Button>
-          <Button asChild type="button" variant="outline">
-            <Link href={"/review" as Route}>
-              Back to review
-              <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.8} className="size-4" />
-            </Link>
-          </Button>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Card size="sm" className="rounded-3xl border border-slate-300 bg-white py-3 shadow-none">
+            <CardContent>
+              <div className="text-[11px] uppercase tracking-[0.16em] text-slate-500">Approved cases</div>
+              <div className="text-2xl font-semibold text-slate-950">{approvedCases.length}</div>
+            </CardContent>
+          </Card>
+          <Card size="sm" className="rounded-3xl border border-slate-300 bg-white py-3 shadow-none">
+            <CardContent>
+              <div className="text-[11px] uppercase tracking-[0.16em] text-slate-500">Batches</div>
+              <div className="text-2xl font-semibold text-slate-950">{batches.length}</div>
+            </CardContent>
+          </Card>
+          <Card size="sm" className="rounded-3xl border border-slate-300 bg-white py-3 shadow-none">
+            <CardContent>
+              <div className="text-[11px] uppercase tracking-[0.16em] text-slate-500">Latest size</div>
+              <div className="text-2xl font-semibold text-slate-950">{batches[0]?.record_count ?? 0}</div>
+            </CardContent>
+          </Card>
         </div>
       </div>
 
@@ -155,26 +183,6 @@ export function ExportsWorkspace({
               <CardDescription>{batches.length} export batch listeleniyor</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="grid gap-3 sm:grid-cols-3">
-                <Card size="sm" className="rounded-3xl border border-border/60 bg-muted/20 py-3 shadow-none">
-                  <CardContent>
-                    <div className="text-[11px] uppercase tracking-[0.16em] text-muted-foreground">Approved cases</div>
-                    <div className="text-2xl font-semibold text-foreground">{approvedCases.length}</div>
-                  </CardContent>
-                </Card>
-                <Card size="sm" className="rounded-3xl border border-border/60 bg-muted/20 py-3 shadow-none">
-                  <CardContent>
-                    <div className="text-[11px] uppercase tracking-[0.16em] text-muted-foreground">Batches</div>
-                    <div className="text-2xl font-semibold text-foreground">{batches.length}</div>
-                  </CardContent>
-                </Card>
-                <Card size="sm" className="rounded-3xl border border-border/60 bg-muted/20 py-3 shadow-none">
-                  <CardContent>
-                    <div className="text-[11px] uppercase tracking-[0.16em] text-muted-foreground">Latest size</div>
-                    <div className="text-2xl font-semibold text-foreground">{batches[0]?.record_count ?? 0}</div>
-                  </CardContent>
-                </Card>
-              </div>
               <ScrollArea className="h-[600px]">
                 <div className="space-y-3">
                   {batches.map((batch) => (

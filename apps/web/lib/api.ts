@@ -7,6 +7,7 @@ import {
   RTCSessionDescriptionPayload,
   SftExportCreatePayload,
   ReviewCaseUpdatePayload,
+  ReviewCaseCreatePayload,
   SessionDetail,
   SessionSummary,
 } from "@/lib/types";
@@ -75,6 +76,21 @@ export async function updateReviewCase(
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
     throw new Error(detail || "Review case update failed");
+  }
+  return response.json() as Promise<DecisionCase>;
+}
+
+export async function createReviewCase(payload: ReviewCaseCreatePayload): Promise<DecisionCase> {
+  const response = await fetch(`${API_BASE}/api/review-cases`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    throw new Error(detail || "Review case creation failed");
   }
   return response.json() as Promise<DecisionCase>;
 }

@@ -5,13 +5,17 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import {
   AiChat02Icon,
   AiVoiceIcon,
+  CheckmarkCircle02Icon,
   StopLossOrderIcon,
 } from "@hugeicons/core-free-icons";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { closeRtcSession, createRtcAnswer } from "@/lib/api";
+import { Textarea } from "@/components/ui/textarea";
+import { closeRtcSession, createReviewCase, createRtcAnswer } from "@/lib/api";
 import type { LiveWorkspaceTurn, SessionDetail, SessionSummary, SocketEvent } from "@/lib/types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
@@ -69,6 +73,29 @@ type AudioProcessingState = {
   channelCount: number | null;
 };
 
+type QuickReviewDraft = {
+  turnId: string;
+  prompt: string;
+  response: string;
+  chosenAnswer: string;
+  qualityScore: number;
+  policyScore: number;
+  uncertaintyScore: number;
+  notes: string;
+};
+
+function buildSessionAliasMap(items: SessionSummary[]) {
+  const orderedIds = [...items]
+    .sort((left, right) => {
+      const leftTime = new Date(left.started_at).getTime();
+      const rightTime = new Date(right.started_at).getTime();
+      return rightTime - leftTime;
+    })
+    .map((item) => item.id);
+
+  return new Map(orderedIds.map((sessionId, index) => [sessionId, `Session ${index + 1}`]));
+}
+
 const DEFAULT_PIPELINE: PipelineState = {
   stage: "Idle",
   endpointDecision: "Waiting",
@@ -114,7 +141,7 @@ export function LiveMonitorConsole({
   const [sessions, setSessions] = useState(initialSessions);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(initialDetail?.session.id ?? initialSessions[0]?.id ?? null);
   const [turns, setTurns] = useState<LiveWorkspaceTurn[]>(
-    initialDetail?.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })) ?? []
+    initialDetail?.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, source_turn_id: turn.id, status: "final" })) ?? []
   );
   const [partialTranscript, setPartialTranscript] = useState("");
   const [pipeline, setPipeline] = useState<PipelineState>(DEFAULT_PIPELINE);
@@ -124,6 +151,11 @@ export function LiveMonitorConsole({
   const [micState, setMicState] = useState<"idle" | "recording" | "error">("idle");
   const [micError, setMicError] = useState("");
   const [loadingSessionId, setLoadingSessionId] = useState<string | null>(null);
+  const [quickReviewOpen, setQuickReviewOpen] = useState(false);
+  const [quickReviewDraft, setQuickReviewDraft] = useState<QuickReviewDraft | null>(null);
+  const [quickReviewError, setQuickReviewError] = useState("");
+  const [quickReviewMessage, setQuickReviewMessage] = useState("");
+  const [isSavingQuickReview, setIsSavingQuickReview] = useState(false);
   const [chatHasOverflow, setChatHasOverflow] = useState(false);
   const [chatHasMoreBelow, setChatHasMoreBelow] = useState(false);
   const [chatHasMoreAbove, setChatHasMoreAbove] = useState(false);
@@ -161,8 +193,7 @@ export function LiveMonitorConsole({
   const finalizeSyncTimerRef = useRef<number | null>(null);
 
   const isOnline = connectionState === "Ready";
-  const liveStatusLabel = getLiveStatusLabel(micState, pipeline.stage);
-  const liveStatusLatency = getLiveStatusLatency(pipeline);
+  const sessionAliasMap = buildSessionAliasMap(sessions);
 
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
@@ -261,6 +292,63 @@ export function LiveMonitorConsole({
       return;
     }
     socket.send(JSON.stringify({ event, payload: { playback_token: playbackToken } }));
+  }
+
+  function openQuickReview(turn: LiveWorkspaceTurn) {
+    if (!selectedSessionIdRef.current) {
+      return;
+    }
+    setQuickReviewDraft({
+      turnId: turn.id,
+      prompt: findNearestUserPrompt(turns, turn.id),
+      response: turn.content,
+      chosenAnswer: "",
+      qualityScore: 2,
+      policyScore: 2,
+      uncertaintyScore: 2,
+      notes: "",
+    });
+    setQuickReviewError("");
+    setQuickReviewMessage("");
+    setQuickReviewOpen(true);
+  }
+
+  function updateQuickReviewDraft<K extends keyof QuickReviewDraft>(key: K, value: QuickReviewDraft[K]) {
+    setQuickReviewDraft((current) => (current ? { ...current, [key]: value } : current));
+  }
+
+  async function saveQuickReview() {
+    if (!selectedSessionIdRef.current || !quickReviewDraft) {
+      return;
+    }
+    setIsSavingQuickReview(true);
+    setQuickReviewError("");
+    setQuickReviewMessage("");
+    try {
+      await createReviewCase({
+        session_id: selectedSessionIdRef.current,
+        prompt: quickReviewDraft.prompt,
+        response: quickReviewDraft.response,
+        expected_response: quickReviewDraft.chosenAnswer,
+        notes: quickReviewDraft.notes,
+        decision: "respond",
+        approved: "pending",
+        topic: "general",
+        manual_quality_score: quickReviewDraft.qualityScore,
+        manual_policy_score: quickReviewDraft.policyScore,
+        manual_uncertainty_score: quickReviewDraft.uncertaintyScore,
+      });
+      setQuickReviewMessage("Review kaydi olusturuldu.");
+      window.setTimeout(() => {
+        setQuickReviewOpen(false);
+        setQuickReviewDraft(null);
+        setQuickReviewMessage("");
+      }, 700);
+    } catch (error) {
+      setQuickReviewError(error instanceof Error ? error.message : "Quick review kaydedilemedi.");
+    } finally {
+      setIsSavingQuickReview(false);
+    }
   }
 
   function clearPlaybackFallback(playbackToken?: string | null) {
@@ -401,7 +489,7 @@ export function LiveMonitorConsole({
       if (selectedSessionIdRef.current !== sessionId) {
         return;
       }
-      setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })));
+      setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, source_turn_id: turn.id, status: "final" })));
       resetTurnTracking();
       utterancePendingRef.current = false;
       if (interactionModeRef.current === "processing") {
@@ -955,7 +1043,7 @@ export function LiveMonitorConsole({
       const detail = (await response.json()) as SessionDetail;
       setSelectedSessionId(sessionId);
       selectedSessionIdRef.current = sessionId;
-      setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, status: "final" })));
+      setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, source_turn_id: turn.id, status: "final" })));
       updatePartialTranscript("");
       setPipeline(DEFAULT_PIPELINE);
       setBargeIn(DEFAULT_BARGE_IN);
@@ -1125,19 +1213,16 @@ export function LiveMonitorConsole({
   }
 
   return (
-    <div className="w-full min-w-0 rounded-[2.25rem] border border-border/70 bg-card/80 p-6 shadow-sm backdrop-blur sm:p-7">
+    <div className="w-full min-w-0 rounded-[2.25rem] border border-slate-300 bg-slate-100/90 p-6 shadow-sm sm:p-7">
       <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
-      <div className="flex items-center justify-between gap-4">
-        <div>
-          <h1 className="text-[2rem] font-semibold tracking-tight text-foreground sm:text-[2.2rem]">RTC</h1>
-        </div>
+      <div className="flex justify-end">
         <Button
           type="button"
           variant="outline"
           className={`rounded-full px-4 py-2 text-sm font-medium ${
             isOnline
-              ? "border-emerald-300/70 bg-emerald-100/70 text-emerald-900"
-              : "border-destructive/40 bg-destructive/10 text-destructive"
+              ? "border-emerald-300 bg-emerald-100 text-emerald-900"
+              : "border-red-300 bg-red-100 text-red-900"
           }`}
         >
           <span
@@ -1149,12 +1234,12 @@ export function LiveMonitorConsole({
         </Button>
       </div>
 
-      <div className="mt-5 rounded-[2rem] border border-border/70 bg-background/70 p-6 shadow-sm transition sm:p-7">
+      <div className="mt-4 rounded-[2rem] border border-slate-300 bg-white p-6 shadow-sm transition sm:p-7">
         <div className="flex items-start gap-5">
           <div className="space-y-3">
             <div className="space-y-1.5">
-              <h2 className="text-[2.7rem] font-semibold leading-none tracking-tight text-foreground sm:text-[3.35rem]">
-                Interrupt the agent in real time
+              <h2 className="text-[2.7rem] font-semibold leading-none tracking-tight text-slate-950 sm:text-[3.35rem]">
+                RTC Agent
               </h2>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1169,64 +1254,62 @@ export function LiveMonitorConsole({
                   Start Call
                 </Button>
               )}
-              <Badge variant="outline" className="rounded-full border-border/70 bg-background/80 px-3.5 py-1.5 text-sm font-medium text-foreground">
-                {liveStatusLabel}
-                {liveStatusLatency !== null ? ` · ${liveStatusLatency.toFixed(0)} ms` : ""}
-              </Badge>
             </div>
             {micError ? <p className="text-sm font-medium text-destructive">{micError}</p> : null}
           </div>
         </div>
       </div>
 
-      <div className="mt-5 grid gap-5 xl:grid-cols-[minmax(0,1fr)_22rem]">
-        <div className="space-y-5">
-          <PipelineRoadmap pipeline={pipeline} />
+      <div className="mt-5 space-y-5">
+        <PipelineRoadmap pipeline={pipeline} />
 
-          <div className="grid gap-5 xl:grid-cols-[17rem_minmax(0,1fr)]">
-            <div className="rounded-[2rem] border border-border/70 bg-background/65 p-4">
-              <div className="flex items-center justify-between gap-3">
-                <div>
-                  <p className="text-lg font-semibold text-foreground">Sessions</p>
-                  <p className="text-sm text-muted-foreground">Start a new call or open an older one.</p>
-                </div>
-                <Button className="rounded-full" onClick={startSession} disabled={micState === "recording"}>
-                  New Session
-                </Button>
+        <div className="grid gap-5 xl:grid-cols-[19.5rem_minmax(0,1fr)]">
+          <div className="rounded-[2rem] border border-border/70 bg-background/65 p-5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-lg font-semibold text-foreground">Sessions</p>
+                <p className="text-sm text-muted-foreground">Start a new call or open an older one.</p>
               </div>
-
-              <ScrollArea className="mt-4 h-[38rem] pr-2">
-                <div className="flex flex-col gap-3">
-                  {sessions.map((session) => (
-                    <button
-                      key={session.id}
-                      type="button"
-                      onClick={() => void openSession(session.id)}
-                      disabled={micState === "recording"}
-                      className={`rounded-[1.35rem] border p-4 text-left transition ${
-                        session.id === selectedSessionId
-                          ? "border-primary/40 bg-primary/10"
-                          : "border-border/70 bg-card/75 hover:border-primary/20 hover:bg-background"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="truncate text-sm font-semibold text-foreground">{formatSessionLabel(session.id)}</span>
-                        <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] uppercase tracking-[0.18em] text-foreground">
-                          {session.state}
-                        </Badge>
-                      </div>
-                      <p className="mt-2 text-xs text-muted-foreground">{formatSessionTime(session.started_at)}</p>
-                      {loadingSessionId === session.id ? (
-                        <p className="mt-2 text-xs font-medium text-primary">Loading...</p>
-                      ) : null}
-                    </button>
-                  ))}
-                </div>
-              </ScrollArea>
+              <Button className="rounded-full" onClick={startSession} disabled={micState === "recording"}>
+                New Session
+              </Button>
             </div>
 
-            <div className="rounded-[2rem] border border-border/70 bg-background/65 p-5">
-              <div className="mb-4 flex items-center justify-between gap-3">
+            <ScrollArea className="mt-5 h-[38rem] pr-3">
+              <div className="flex flex-col gap-3">
+                {sessions.map((session) => (
+                  <button
+                    key={session.id}
+                    type="button"
+                    onClick={() => void openSession(session.id)}
+                    disabled={micState === "recording"}
+                    className={`rounded-[1.35rem] border px-5 py-4 text-left transition ${
+                      session.id === selectedSessionId
+                        ? "border-primary/40 bg-primary/10"
+                        : "border-border/70 bg-card/75 hover:border-primary/20 hover:bg-background"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="truncate text-sm font-semibold text-foreground">
+                        {sessionAliasMap.get(session.id) ?? "Session"}
+                      </span>
+                      <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] uppercase tracking-[0.18em] text-foreground">
+                        {session.state}
+                      </Badge>
+                    </div>
+                    <p className="mt-2 text-xs text-muted-foreground">{formatSessionTime(session.started_at)}</p>
+                    {loadingSessionId === session.id ? (
+                      <p className="mt-2 text-xs font-medium text-primary">Loading...</p>
+                    ) : null}
+                  </button>
+                ))}
+              </div>
+            </ScrollArea>
+          </div>
+
+          <div className="rounded-[2rem] border border-border/70 bg-background/65 p-4">
+            <div className="mb-4 flex items-center justify-between gap-3">
+              <div className="flex items-center justify-between gap-3">
                 <div>
                   <p className="text-lg font-semibold text-foreground">Live chat</p>
                   <p className="text-sm text-muted-foreground">
@@ -1238,120 +1321,194 @@ export function LiveMonitorConsole({
                   Active
                 </Badge>
               </div>
+            </div>
 
-              <div ref={chatScrollAreaRef} className="relative">
-                <ScrollArea className="h-[31rem] rounded-[1.75rem] border border-border/70 bg-card/75 px-4 py-4">
-                  <div className="flex flex-col gap-3.5">
-                    {turns.length === 0 && !partialTranscript ? (
-                      <div className="flex min-h-[18rem] items-center justify-center text-center text-2xl text-muted-foreground">
-                        Messages will appear here when the live call starts.
-                      </div>
-                    ) : null}
+            <div ref={chatScrollAreaRef} className="relative">
+              <ScrollArea className="h-[31rem] rounded-[1.75rem] border border-border/70 bg-card/75 px-4 py-4">
+                <div className="flex flex-col gap-3.5">
+                  {turns.length === 0 && !partialTranscript ? (
+                    <div className="flex min-h-[18rem] items-center justify-center text-center text-2xl text-muted-foreground">
+                      Messages will appear here when the live call starts.
+                    </div>
+                  ) : null}
 
-                    {turns.map((turn) => (
-                      <div key={turn.id} className={`flex ${messageAlign(turn.role)}`}>
-                        <div className={`max-w-[78%] rounded-[1.6rem] px-4 py-3 shadow-sm ${bubbleTone(turn.role)}`}>
-                          <div className="flex items-center justify-between gap-3">
-                            <span className="text-sm font-semibold">{bubbleLabel(turn.role)}</span>
-                            <div className="flex items-center gap-2">
-                              {turn.latency_ms !== null && turn.latency_ms !== undefined ? (
-                                <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
-                                  {turn.latency_ms.toFixed(0)} ms
-                                </span>
-                              ) : null}
-                              {turn.phase_label ? (
-                                <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
-                                  {turn.phase_label}
-                                </span>
-                              ) : null}
-                              <span className="text-[11px] uppercase tracking-[0.24em] opacity-60">{turn.route ?? "n/a"}</span>
-                            </div>
-                          </div>
-                          <p className="mt-2 whitespace-pre-wrap text-[15px] leading-6">{turn.content}</p>
-                        </div>
-                      </div>
-                    ))}
-
-                    {partialTranscript ? (
-                      <div className="flex justify-end">
-                        <div className="max-w-[78%] rounded-[1.6rem] border border-primary/25 bg-primary/10 px-4 py-3 text-foreground shadow-sm">
-                          <div className="flex items-center gap-2 text-sm font-semibold">
-                            <HugeiconsIcon icon={AiChat02Icon} strokeWidth={1.8} />
-                            Listening
-                            {pipeline.sttPartialMs !== null ? (
+                  {turns.map((turn) => (
+                    <div key={turn.id} className={`flex ${messageAlign(turn.role)}`}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (turn.role === "ASSISTANT" || turn.role === "HANDOFF") {
+                            openQuickReview(turn);
+                          }
+                        }}
+                        className={`max-w-[78%] rounded-[1.6rem] px-4 py-3 text-left shadow-sm transition ${
+                          turn.role === "ASSISTANT" || turn.role === "HANDOFF"
+                            ? "cursor-pointer hover:-translate-y-0.5 hover:shadow-md"
+                            : "cursor-default"
+                        } ${bubbleTone(turn.role)}`}
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="text-sm font-semibold">{bubbleLabel(turn.role)}</span>
+                          <div className="flex items-center gap-2">
+                            {turn.latency_ms !== null && turn.latency_ms !== undefined ? (
                               <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
-                                {pipeline.sttPartialMs.toFixed(0)} ms
+                                {turn.latency_ms.toFixed(0)} ms
+                              </span>
+                            ) : null}
+                            {turn.phase_label ? (
+                              <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                                {turn.phase_label}
+                              </span>
+                            ) : null}
+                            <span className="text-[11px] uppercase tracking-[0.24em] opacity-60">{turn.route ?? "n/a"}</span>
+                            {turn.role === "ASSISTANT" || turn.role === "HANDOFF" ? (
+                              <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                                Review
                               </span>
                             ) : null}
                           </div>
-                          <p className="mt-2 whitespace-pre-wrap text-[15px] leading-6">{partialTranscript}</p>
                         </div>
-                      </div>
-                    ) : null}
-                  </div>
-                </ScrollArea>
-
-                {chatHasMoreAbove ? (
-                  <div className="pointer-events-none absolute inset-x-5 top-3 h-10 rounded-t-[1.25rem] bg-gradient-to-b from-background/95 via-background/50 to-transparent" />
-                ) : null}
-
-                {chatHasMoreBelow ? (
-                  <>
-                    <div className="pointer-events-none absolute inset-x-5 bottom-3 h-16 rounded-b-[1.25rem] bg-gradient-to-t from-background via-background/85 to-transparent" />
-                    <div className="pointer-events-none absolute inset-x-0 bottom-6 flex justify-center">
-                      <button
-                        type="button"
-                        onClick={() => scrollChatToBottom()}
-                        className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-primary/20 bg-background/95 px-4 py-2 text-sm font-medium text-foreground shadow-lg shadow-primary/10 transition hover:border-primary/35 hover:text-primary"
-                      >
-                        <span className="text-base leading-none animate-bounce">↓</span>
-                        Latest messages below
+                        <p className="mt-2 whitespace-pre-wrap text-[15px] leading-6">{turn.content}</p>
                       </button>
                     </div>
-                  </>
-                ) : null}
-              </div>
-            </div>
-          </div>
-        </div>
+                  ))}
 
-        <div className="space-y-3.5">
-          <div className="rounded-[1.75rem] border border-border/70 bg-card/75 p-4 shadow-sm">
-            <div className="rounded-[1.25rem] border border-border/70 bg-background/70 p-4">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-sm font-semibold text-foreground">Barge-in telemetry</p>
-                <Badge variant="outline" className="rounded-full border-border/70 bg-card px-3 py-1 text-xs text-foreground">
-                  {formatBargeInStage(bargeIn.stage)}
-                </Badge>
-              </div>
-              <div className="mt-3 grid gap-3">
-                <RiskRow label="Gate 1 candidates" value={bargeIn.candidateCount} />
-                <RiskRow label="Gate 2 rejects" value={bargeIn.rejectCount} />
-                <RiskRow label="Interrupt confirms" value={bargeIn.interruptCount} />
-                <RiskRow label="Last VAD score" value={bargeIn.lastVadScore} />
-                <RiskRow label="Last speech score" value={bargeIn.lastSpeechScore} />
-              </div>
-            </div>
+                  {partialTranscript ? (
+                    <div className="flex justify-end">
+                      <div className="max-w-[78%] rounded-[1.6rem] border border-primary/25 bg-primary/10 px-4 py-3 text-foreground shadow-sm">
+                        <div className="flex items-center gap-2 text-sm font-semibold">
+                          <HugeiconsIcon icon={AiChat02Icon} strokeWidth={1.8} />
+                          Listening
+                          {pipeline.sttPartialMs !== null ? (
+                            <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
+                              {pipeline.sttPartialMs.toFixed(0)} ms
+                            </span>
+                          ) : null}
+                        </div>
+                        <p className="mt-2 whitespace-pre-wrap text-[15px] leading-6">{partialTranscript}</p>
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              </ScrollArea>
 
-            <div className="mt-5 rounded-[1.25rem] border border-border/70 bg-background/70 p-4">
-              <div className="flex items-center justify-between gap-3">
-                <p className="text-sm font-semibold text-foreground">Audio processing</p>
-                <Badge variant="outline" className="rounded-full border-border/70 bg-card px-3 py-1 text-xs text-foreground">
-                  {micState === "recording" ? "Active" : "Idle"}
-                </Badge>
-              </div>
-              <div className="mt-3 grid gap-3">
-                <RiskTextRow label="AEC" value={formatToggleValue(audioProcessing.echoCancellation)} />
-                <RiskTextRow label="AEC mode" value={formatAecModeValue(audioProcessing)} />
-                <RiskTextRow label="Noise suppression" value={formatToggleValue(audioProcessing.noiseSuppression)} />
-                <RiskTextRow label="Auto gain control" value={formatToggleValue(audioProcessing.autoGainControl)} />
-                <RiskTextRow label="Sample rate" value={audioProcessing.sampleRate === null ? "Waiting" : `${audioProcessing.sampleRate} Hz`} />
-                <RiskTextRow label="Channels" value={audioProcessing.channelCount === null ? "Waiting" : String(audioProcessing.channelCount)} />
-              </div>
+              {chatHasMoreAbove ? (
+                <div className="pointer-events-none absolute inset-x-5 top-3 h-10 rounded-t-[1.25rem] bg-gradient-to-b from-background/95 via-background/50 to-transparent" />
+              ) : null}
+
+              {chatHasMoreBelow ? (
+                <>
+                  <div className="pointer-events-none absolute inset-x-5 bottom-3 h-16 rounded-b-[1.25rem] bg-gradient-to-t from-background via-background/85 to-transparent" />
+                  <div className="pointer-events-none absolute inset-x-0 bottom-6 flex justify-center">
+                    <button
+                      type="button"
+                      onClick={() => scrollChatToBottom()}
+                      className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-primary/20 bg-background/95 px-4 py-2 text-sm font-medium text-foreground shadow-lg shadow-primary/10 transition hover:border-primary/35 hover:text-primary"
+                    >
+                      <span className="text-base leading-none animate-bounce">↓</span>
+                      Latest messages below
+                    </button>
+                  </div>
+                </>
+              ) : null}
             </div>
           </div>
         </div>
       </div>
+
+      <Dialog
+        open={quickReviewOpen}
+        onOpenChange={(open) => {
+          setQuickReviewOpen(open);
+          if (!open) {
+            setQuickReviewError("");
+            setQuickReviewMessage("");
+          }
+        }}
+      >
+        <DialogContent className="w-[min(92vw,54rem)] gap-3 rounded-[1.5rem] border border-slate-300 bg-slate-100 p-4">
+          <DialogHeader className="space-y-1">
+            <DialogTitle className="text-base">Quick live review</DialogTitle>
+          </DialogHeader>
+
+          {quickReviewDraft ? (
+            <div className="grid gap-3 md:grid-cols-[minmax(0,1.2fr)_minmax(0,0.8fr)]">
+              <div className="space-y-3">
+                <div className="rounded-[1.2rem] border border-border/70 bg-card/85 p-3 shadow-sm">
+                  <div className="text-xs font-semibold text-foreground">Prompt</div>
+                  <p className="mt-1.5 text-xs leading-5 text-foreground">
+                    {quickReviewDraft.prompt || "User prompt bulunamadi."}
+                  </p>
+                </div>
+
+                <div className="rounded-[1.2rem] border border-border/70 bg-card/85 p-3 shadow-sm">
+                  <div className="text-xs font-semibold text-foreground">Agent answer</div>
+                  <p className="mt-1.5 text-xs leading-5 text-foreground">{quickReviewDraft.response}</p>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-950">Expected answer</div>
+                  <Textarea
+                    value={quickReviewDraft.chosenAnswer}
+                    onChange={(event) => updateQuickReviewDraft("chosenAnswer", event.target.value)}
+                    placeholder="Asil verilmesi gereken cevabi yaz"
+                    className="min-h-[96px] border-slate-300 bg-white text-xs text-slate-950"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-3">
+                <div className="space-y-2 rounded-[1.2rem] border border-slate-300 bg-white p-3">
+                  <div className="text-xs font-semibold text-slate-950">Quick scoring</div>
+                  <MiniRiskSlider label="Quality" value={quickReviewDraft.qualityScore} onChange={(value) => updateQuickReviewDraft("qualityScore", value)} />
+                  <MiniRiskSlider label="Policy" value={quickReviewDraft.policyScore} onChange={(value) => updateQuickReviewDraft("policyScore", value)} />
+                  <MiniRiskSlider label="Uncertainty" value={quickReviewDraft.uncertaintyScore} onChange={(value) => updateQuickReviewDraft("uncertaintyScore", value)} />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-950">Notes</div>
+                  <Input
+                    value={quickReviewDraft.notes}
+                    onChange={(event) => updateQuickReviewDraft("notes", event.target.value)}
+                    placeholder="Opsiyonel not"
+                    className="h-9 border-slate-300 bg-white text-xs text-slate-950"
+                  />
+                </div>
+
+                {(quickReviewError || quickReviewMessage) && (
+                  <div className="flex flex-wrap gap-2">
+                    {quickReviewError ? <Badge variant="destructive">{quickReviewError}</Badge> : null}
+                    {quickReviewMessage ? (
+                      <Badge variant="secondary" className="gap-2">
+                        <HugeiconsIcon icon={CheckmarkCircle02Icon} strokeWidth={1.8} className="size-3.5" />
+                        {quickReviewMessage}
+                      </Badge>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              className="border-slate-300 bg-white text-slate-900"
+              onClick={() => {
+                setQuickReviewOpen(false);
+                setQuickReviewError("");
+                setQuickReviewMessage("");
+              }}
+            >
+              Close
+            </Button>
+            <Button type="button" className="bg-slate-950 text-white hover:bg-slate-800" onClick={() => void saveQuickReview()} disabled={isSavingQuickReview || !quickReviewDraft}>
+              {isSavingQuickReview ? "Saving..." : "Save to review"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
@@ -1524,53 +1681,48 @@ function messageAlign(role: string) {
   return "justify-start";
 }
 
-function getLiveStatusLabel(micState: "idle" | "recording" | "error", stage: string) {
-  if (micState === "error") {
-    return "Microphone error";
+function findNearestUserPrompt(turns: LiveWorkspaceTurn[], turnId: string) {
+  const selectedIndex = turns.findIndex((turn) => turn.id === turnId);
+  if (selectedIndex < 0) {
+    return "";
   }
-  if (micState !== "recording") {
-    return "Call idle";
+  for (let index = selectedIndex - 1; index >= 0; index -= 1) {
+    if (turns[index]?.role === "USER") {
+      return turns[index].content;
+    }
   }
-  if (stage === "Voice transcribing") {
-    return "Voice transcribing";
-  }
-  if (stage === "LLM review" || stage === "Generating answer") {
-    return "LLM review";
-  }
-  if (stage === "Playing reply") {
-    return "Playing TTS reply";
-  }
-  if (stage === "Handoff" || stage === "Handoff completed") {
-    return "Handoff";
-  }
-  if (stage === "Listening") {
-    return "Listening to customer";
-  }
-  return stage;
+  return "";
 }
 
-function getLiveStatusLatency(pipeline: PipelineState) {
-  if (pipeline.stage === "Voice transcribing") {
-    return pipeline.sttFinalMs ?? pipeline.sttPartialMs;
-  }
-  if (pipeline.stage === "LLM review" || pipeline.stage === "Generating answer") {
-    return pipeline.firstTokenMs ?? pipeline.sttFinalMs;
-  }
-  if (pipeline.stage === "Playing reply") {
-    return pipeline.totalMs;
-  }
-  return null;
-}
-
-function formatBargeInStage(stage: string) {
-  if (stage === "gate1_candidate") return "Gate 1 active";
-  if (stage === "rejected") return "Interrupt rejected";
-  if (stage === "interrupt_confirmed") return "Interrupt confirmed";
-  if (stage === "collecting_post_interrupt") return "Collecting post-interrupt";
-  if (stage === "finalized") return "Post-interrupt finalized";
-  if (stage === "STT finalizing") return "STT finalizing";
-  if (!stage || stage === "Idle") return "Idle";
-  return stage;
+function MiniRiskSlider({
+  label,
+  value,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between gap-3">
+        <div className="text-sm font-medium text-slate-900">{label}</div>
+        <Badge variant="outline" className="border-slate-300 bg-slate-100 text-slate-900">
+          {value} / 3
+        </Badge>
+      </div>
+      <input
+        type="range"
+        min={1}
+        max={3}
+        step={1}
+        value={value}
+        onChange={(event) => onChange(Number(event.target.value))}
+        className="h-3 w-full cursor-pointer appearance-none rounded-full border border-slate-300 bg-slate-200 accent-slate-900"
+        aria-label={`${label} score`}
+      />
+    </div>
+  );
 }
 
 function readTrackAudioSettings(track: MediaStreamTrack): AudioProcessingState {
@@ -1618,23 +1770,6 @@ function readTrackAudioSettings(track: MediaStreamTrack): AudioProcessingState {
     sampleRate: typeof settings.sampleRate === "number" ? settings.sampleRate : null,
     channelCount: typeof settings.channelCount === "number" ? settings.channelCount : null,
   };
-}
-
-function formatToggleValue(value: boolean | null) {
-  if (value === null) {
-    return "Unavailable";
-  }
-  return value ? "On" : "Off";
-}
-
-function formatAecModeValue(audioProcessing: AudioProcessingState) {
-  if (audioProcessing.echoCancellationMode) {
-    return audioProcessing.echoCancellationMode;
-  }
-  if (audioProcessing.echoCancellation !== null) {
-    return "Browser-managed";
-  }
-  return "Not exposed by browser";
 }
 
 function shouldImmediateHandoffCommit(text: string) {
@@ -1691,26 +1826,6 @@ function normalizeForSpeech(text: string) {
     .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function RiskRow({ label, value, suffix = "" }: { label: string; value: number | null; suffix?: string }) {
-  return (
-    <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/70 px-3 py-2">
-      <span className="text-sm text-muted-foreground">{label}</span>
-      <span className="text-sm font-semibold text-foreground">
-        {value === null ? "Waiting" : `${value.toFixed(1)}${suffix}`}
-      </span>
-    </div>
-  );
-}
-
-function RiskTextRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-center justify-between gap-3 rounded-xl border border-border/70 bg-background/70 px-3 py-2">
-      <span className="text-sm text-muted-foreground">{label}</span>
-      <span className="text-sm font-semibold text-foreground">{value}</span>
-    </div>
-  );
 }
 
 function PipelineRoadmap({ pipeline }: { pipeline: PipelineState }) {

@@ -10,9 +10,11 @@ from src.api.deps import get_container, get_db
 from src.api.live_events import broadcast_event
 from src.core.container import ServiceContainer
 from src.models.audio import AudioAsset
-from src.models.call import CallSession
-from src.models.decision import DecisionCase, EvaluationRun, ExportBatch
+from src.models.call import CallSession, CallTurn
+from src.models.decision import DecisionAssessment, DecisionCase, EvaluationRun, ExportBatch
+from src.models.enums import TurnRole
 from src.schemas.session import (
+    DecisionCaseCreateBody,
     DecisionCaseRead,
     DecisionCaseUpdateBody,
     EvaluationRunRead,
@@ -89,6 +91,82 @@ async def list_review_cases(
     return [DecisionCaseRead.model_validate(row) for row in result.scalars().all()]
 
 
+@router.post("/review-cases", response_model=DecisionCaseRead)
+async def create_review_case(
+    body: DecisionCaseCreateBody,
+    db: AsyncSession = Depends(get_db),
+) -> DecisionCaseRead:
+    session = await db.get(CallSession, body.session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    user_turn = await _find_or_create_turn(
+        db,
+        session_id=body.session_id,
+        role=TurnRole.USER,
+        content=body.prompt,
+        route="rtc_review_capture",
+    )
+    response_role = TurnRole.HANDOFF if body.decision == "handoff" else TurnRole.ASSISTANT
+    response_route = "handoff" if body.decision == "handoff" else "main"
+    response_turn = await _find_or_create_turn(
+        db,
+        session_id=body.session_id,
+        role=response_role,
+        content=body.response,
+        route=response_route,
+    )
+
+    case = DecisionCase(
+        session_id=body.session_id,
+        user_turn_id=user_turn.id,
+        response_turn_id=response_turn.id,
+        source="rtc_live_chat_review",
+        topic=body.topic,
+        prompt=body.prompt,
+        response=body.response,
+        expected_response=body.expected_response,
+        decision=body.decision,
+        approved=body.approved,
+        label=body.label,
+        reviewer=body.reviewer,
+        notes=body.notes,
+        metadata_json={
+            "route": response_route,
+            "captured_from": "rtc_live_chat",
+        },
+    )
+    db.add(case)
+    await db.flush()
+
+    raw_payload: dict[str, object] = {
+        "topic": body.topic,
+        "manual_quality_score": body.manual_quality_score,
+        "manual_policy_score": body.manual_policy_score,
+        "manual_uncertainty_score": body.manual_uncertainty_score,
+    }
+    assessment = DecisionAssessment(
+        case_id=case.id,
+        decision=body.decision,
+        summary_reason="Captured from RTC live chat review.",
+        quality_risk=_score_to_risk_level(body.manual_quality_score) if body.manual_quality_score is not None else "low",
+        policy_risk=_score_to_risk_level(body.manual_policy_score) if body.manual_policy_score is not None else "low",
+        uncertainty_risk=_score_to_risk_level(body.manual_uncertainty_score) if body.manual_uncertainty_score is not None else "low",
+        risk_labels=body.label,
+        raw_payload={key: value for key, value in raw_payload.items() if value is not None},
+    )
+    db.add(assessment)
+    await db.commit()
+
+    refreshed_case = await db.scalar(
+        select(DecisionCase)
+        .options(selectinload(DecisionCase.assessments))
+        .where(DecisionCase.id == case.id)
+    )
+    assert refreshed_case is not None
+    return DecisionCaseRead.model_validate(refreshed_case)
+
+
 @router.patch("/review-cases/{case_id}", response_model=DecisionCaseRead)
 async def update_review_case(
     case_id: int,
@@ -104,8 +182,35 @@ async def update_review_case(
         raise HTTPException(status_code=404, detail="Decision case not found")
 
     payload = body.model_dump(exclude_unset=True)
+    manual_scores = {
+        "manual_quality_score": payload.pop("manual_quality_score", None),
+        "manual_policy_score": payload.pop("manual_policy_score", None),
+        "manual_uncertainty_score": payload.pop("manual_uncertainty_score", None),
+    }
     for field, value in payload.items():
         setattr(case, field, value)
+    if any(score is not None for score in manual_scores.values()):
+        assessment = _latest_assessment(case.assessments)
+        if assessment is None:
+            assessment = DecisionAssessment(
+                case_id=case.id,
+                decision=case.decision,
+                summary_reason="Manual review risk scoring added.",
+                risk_labels=[],
+                raw_payload={},
+            )
+            db.add(assessment)
+        raw_payload = dict(assessment.raw_payload or {})
+        for key, value in manual_scores.items():
+            if value is not None:
+                raw_payload[key] = value
+        assessment.raw_payload = raw_payload
+        if manual_scores["manual_quality_score"] is not None:
+            assessment.quality_risk = _score_to_risk_level(manual_scores["manual_quality_score"])
+        if manual_scores["manual_policy_score"] is not None:
+            assessment.policy_risk = _score_to_risk_level(manual_scores["manual_policy_score"])
+        if manual_scores["manual_uncertainty_score"] is not None:
+            assessment.uncertainty_risk = _score_to_risk_level(manual_scores["manual_uncertainty_score"])
     await db.commit()
     refreshed_case = await db.scalar(
         select(DecisionCase)
@@ -114,6 +219,54 @@ async def update_review_case(
     )
     assert refreshed_case is not None
     return DecisionCaseRead.model_validate(refreshed_case)
+
+
+def _score_to_risk_level(score: int) -> str:
+    return {1: "low", 2: "medium", 3: "high"}[score]
+
+
+def _latest_assessment(assessments: list[DecisionAssessment]) -> DecisionAssessment | None:
+    if not assessments:
+        return None
+    return max(
+        assessments,
+        key=lambda item: (
+            item.created_at or 0,
+            item.id or 0,
+        ),
+    )
+
+
+async def _find_or_create_turn(
+    db: AsyncSession,
+    *,
+    session_id: str,
+    role: TurnRole,
+    content: str,
+    route: str | None,
+) -> CallTurn:
+    existing = await db.scalar(
+        select(CallTurn)
+        .where(
+            CallTurn.session_id == session_id,
+            CallTurn.role == role,
+            CallTurn.content == content,
+        )
+        .order_by(CallTurn.id.desc())
+        .limit(1)
+    )
+    if existing is not None:
+        return existing
+
+    created = CallTurn(
+        session_id=session_id,
+        role=role,
+        content=content,
+        route=route,
+    )
+    db.add(created)
+    await db.flush()
+    return created
 
 
 @router.get("/export-batches", response_model=list[ExportBatchRead])
