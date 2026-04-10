@@ -8,7 +8,6 @@ import {
   CheckmarkCircle02Icon,
   ArrowRight01Icon,
   Cancel01Icon,
-  Clock01Icon,
   NoteIcon,
   Search01Icon,
   StopLossOrderIcon,
@@ -31,7 +30,6 @@ import {
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Textarea } from "@/components/ui/textarea";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
 const QUICK_LABELS = [
   "relevant",
@@ -222,7 +220,6 @@ function buildSessionAliasMap(items: DecisionCase[]) {
 }
 
 export function ReviewWorkspace({ initialCases }: { initialCases: DecisionCase[] }) {
-  const llmAvailable = false;
   const [cases, setCases] = useState(initialCases);
   const [selectedId, setSelectedId] = useState<number | null>(initialCases[0]?.id ?? null);
   const [query, setQuery] = useState("");
@@ -379,7 +376,7 @@ export function ReviewWorkspace({ initialCases }: { initialCases: DecisionCase[]
               Review Queue
             </div>
             <div>
-              <h1 className="text-2xl font-semibold tracking-tight text-slate-950">Decision case review workspace</h1>
+              <h1 className="text-2xl font-semibold text-slate-950">Decision case review workspace</h1>
             </div>
           </div>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
@@ -421,38 +418,32 @@ export function ReviewWorkspace({ initialCases }: { initialCases: DecisionCase[]
         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
           <Card size="sm" className="rounded-3xl border border-slate-300 bg-white py-3 shadow-none">
             <CardContent className="space-y-2">
-              <div className="text-[11px] uppercase tracking-[0.16em] text-slate-500">Pending queue</div>
-              <div className="text-3xl font-semibold tracking-tight text-slate-950">{pendingCount}</div>
+              <div className="text-[11px] uppercase text-slate-500">Pending queue</div>
+              <div className="text-3xl font-semibold text-slate-950">{pendingCount}</div>
               <div className="text-xs text-slate-600">İlk aksiyon bekleyen kayıtlar</div>
             </CardContent>
           </Card>
           <Card size="sm" className="rounded-3xl border border-slate-300 bg-white py-3 shadow-none">
             <CardContent className="space-y-2">
-              <div className="text-[11px] uppercase tracking-[0.16em] text-slate-500">Approved</div>
-              <div className="text-3xl font-semibold tracking-tight text-slate-950">{approvedCount}</div>
+              <div className="text-[11px] uppercase text-slate-500">Approved</div>
+              <div className="text-3xl font-semibold text-slate-950">{approvedCount}</div>
               <div className="text-xs text-slate-600">Export için hazır kayıtlar</div>
             </CardContent>
           </Card>
           <Card size="sm" className="rounded-3xl border border-slate-300 bg-white py-3 shadow-none">
             <CardContent className="space-y-2">
-              <div className="text-[11px] uppercase tracking-[0.16em] text-slate-500">Handoff</div>
-              <div className="text-3xl font-semibold tracking-tight text-slate-950">{handoffCount}</div>
+              <div className="text-[11px] uppercase text-slate-500">Handoff</div>
+              <div className="text-3xl font-semibold text-slate-950">{handoffCount}</div>
               <div className="text-xs text-slate-600">İnsana devir kararı alan kayıtlar</div>
             </CardContent>
           </Card>
           <Card size="sm" className="rounded-3xl border border-slate-300 bg-white py-3 shadow-none">
             <CardContent className="flex h-full flex-col justify-between gap-3">
               <div className="space-y-2">
-                <div className="text-[11px] uppercase tracking-[0.16em] text-slate-500">Flow</div>
-                <div className="text-sm font-semibold text-slate-950">Review buradan Evaluation ve Exports’a akar</div>
+                <div className="text-[11px] uppercase text-slate-500">Flow</div>
+                <div className="text-sm font-semibold text-slate-950">Review buradan Exports’a akar</div>
               </div>
               <div className="flex flex-wrap gap-2">
-                <Button asChild type="button" variant="outline" size="sm" className="border-slate-300 bg-white text-slate-900">
-                  <Link href={"/evaluation" as Route}>
-                    Evaluation
-                    <HugeiconsIcon icon={ArrowRight01Icon} strokeWidth={1.8} className="size-4" />
-                  </Link>
-                </Button>
                 <Button asChild type="button" variant="outline" size="sm" className="border-slate-300 bg-white text-slate-900">
                   <Link href={"/exports" as Route}>
                     Exports
@@ -605,7 +596,7 @@ export function ReviewWorkspace({ initialCases }: { initialCases: DecisionCase[]
                         {riskSummary(assessment).map((entry) => (
                           <Card key={entry.key} size="sm" className="rounded-3xl border border-border/60 bg-muted/20 py-3 shadow-none">
                             <CardContent className="space-y-2">
-                              <div className="text-[11px] uppercase tracking-[0.16em] text-muted-foreground">{entry.key}</div>
+                              <div className="text-[11px] uppercase text-muted-foreground">{entry.key}</div>
                               <Badge variant={riskTone(entry.value)} className={riskClassName(entry.value)}>
                                 {entry.value ?? "unknown"}
                               </Badge>
@@ -692,23 +683,6 @@ export function ReviewWorkspace({ initialCases }: { initialCases: DecisionCase[]
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="text-sm font-medium text-foreground">Current response</div>
-                          <div className="flex items-center gap-2">
-                            <Button type="button" size="sm" variant="outline" disabled={!llmAvailable}>
-                              AI ile doldur
-                            </Button>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  className="inline-flex size-8 items-center justify-center rounded-full border border-border/70 bg-muted/20 text-sm font-semibold text-muted-foreground transition hover:bg-muted/40 hover:text-foreground"
-                                  aria-label="AI ile doldur bilgisi"
-                                >
-                                  i
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent sideOffset={8}>LLM yoksa calismaz.</TooltipContent>
-                            </Tooltip>
-                          </div>
                         </div>
                         <Textarea
                           value={form.response}
@@ -798,26 +772,24 @@ export function ReviewWorkspace({ initialCases }: { initialCases: DecisionCase[]
                       )}
 
                       <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="text-xs text-muted-foreground">
-                          Updated {selectedCase.updated_at ? new Date(selectedCase.updated_at).toLocaleString() : "-"}
+                        <div className="flex flex-wrap items-center gap-3">
+                          <div className="text-xs text-muted-foreground">
+                            Updated {selectedCase.updated_at ? new Date(selectedCase.updated_at).toLocaleString() : "-"}
+                          </div>
+                          {saveMessage ? (
+                            <Badge variant="secondary" className="gap-2">
+                              <HugeiconsIcon icon={CheckmarkCircle02Icon} strokeWidth={1.8} className="size-4" />
+                              {saveMessage}
+                            </Badge>
+                          ) : null}
                         </div>
                         <Button
                           type="button"
                           onClick={saveCurrentCase}
                           disabled={isSaving}
-                          variant={saveMessage ? "secondary" : "default"}
-                          className={saveMessage ? "gap-2 border-emerald-300 bg-emerald-100 text-emerald-900 hover:bg-emerald-200" : "gap-2"}
+                          className="gap-2"
                         >
-                          {isSaving ? (
-                            "Saving..."
-                          ) : saveMessage ? (
-                            <>
-                              <HugeiconsIcon icon={CheckmarkCircle02Icon} strokeWidth={1.8} className="size-4" />
-                              Review saved
-                            </>
-                          ) : (
-                            "Save review"
-                          )}
+                          {isSaving ? "Saving..." : "Save review"}
                         </Button>
                       </div>
                     </>

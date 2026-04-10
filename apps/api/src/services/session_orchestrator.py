@@ -324,7 +324,7 @@ class SessionOrchestrator:
         if not self.is_token_active(session.id, playback_token):
             return None
         delivered_via_webrtc = False
-        if self.rtc_service is not None and not utterance.audio_bytes:
+        if self.rtc_service is not None and utterance.audio_bytes:
             delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
                 session.id,
                 playback_token,
@@ -421,7 +421,7 @@ class SessionOrchestrator:
         if not self.is_token_active(session.id, playback_token):
             return
         delivered_via_webrtc = False
-        if self.rtc_service is not None and not utterance.audio_bytes:
+        if self.rtc_service is not None and utterance.audio_bytes:
             delivered_via_webrtc = await self.rtc_service.enqueue_utterance(
                 session.id,
                 playback_token,
@@ -548,12 +548,6 @@ class SessionOrchestrator:
 
     def is_agent_speaking(self, session_id: str) -> bool:
         return session_id in self._playing_response_tokens
-
-    def interrupt_response(self, session_id: str) -> str | None:
-        token = self._active_response_tokens.pop(session_id, None)
-        self._playing_response_tokens.pop(session_id, None)
-        self.cancel_main_route(session_id)
-        return token
 
     def _build_handoff_text(self, reason: str) -> str:
         lowered = reason.lower()

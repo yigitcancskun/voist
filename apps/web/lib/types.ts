@@ -44,7 +44,7 @@ export type Turn = {
   created_at: string;
 };
 
-export type LiveWorkspaceTurn = Turn & {
+export type LiveWorkspaceTurn = Omit<Turn, "id"> & {
   id: string;
   source_turn_id?: number | null;
   status?: "partial" | "streaming" | "final";
@@ -129,34 +129,9 @@ export type SftExportCreatePayload = {
   topics?: string[] | null;
 };
 
-export type EvaluationRunItem = {
-  id: number;
-  case_id: number;
-  expected_decision: string;
-  predicted_decision: string;
-  expected_topic: string;
-  predicted_topic: string;
-  matched: boolean;
-  details_json: Record<string, unknown>;
-  created_at: string;
-};
-
-export type EvaluationRun = {
-  id: number;
-  kind: string;
-  created_by: string;
-  filters_json: Record<string, unknown>;
-  case_count: number;
-  match_count: number;
-  accuracy: number;
-  summary_json: Record<string, unknown>;
-  created_at: string;
-  items: EvaluationRunItem[];
-};
-
-export type ReplayEvaluationCreatePayload = {
+export type DpoExportCreatePayload = {
   created_by?: string;
-  approved?: string | null;
+  approved?: string;
   topics?: string[] | null;
-  limit?: number;
+  mode?: "train" | "debug";
 };

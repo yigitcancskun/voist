@@ -1,5 +1,5 @@
 {
-  "name": "big-brother",
+  "name": "voist",
   "private": true,
   "packageManager": "pnpm@9.15.0",
   "scripts": {
@@ -8,4 +8,3 @@
     "lint": "pnpm --filter web lint"
   }
 }
-

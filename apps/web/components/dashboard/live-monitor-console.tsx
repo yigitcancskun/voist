@@ -18,11 +18,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { closeRtcSession, createReviewCase, createRtcAnswer } from "@/lib/api";
 import type { LiveWorkspaceTurn, SessionDetail, SessionSummary, SocketEvent } from "@/lib/types";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
-const WS_BASE = process.env.NEXT_PUBLIC_WS_BASE_URL ?? "ws://localhost:8000";
 const MAX_UTTERANCE_MS = 12000;
-const INTERRUPT_IDLE_PROMPT_MS = 2800;
-const INTERRUPT_IDLE_PROMPT_TEXT = "Evet, sizi dinliyorum.";
 const HANDOFF_FASTLANE_TERMS = [
   "temsilci",
   "musteri temsilci",
@@ -40,6 +36,27 @@ const HANDOFF_FASTLANE_TERMS = [
   "canlı destek",
 ];
 
+function getPublicApiBase(): string {
+  if (process.env.NEXT_PUBLIC_API_BASE_URL) {
+    return process.env.NEXT_PUBLIC_API_BASE_URL;
+  }
+  if (typeof window !== "undefined") {
+    return `${window.location.protocol}//${window.location.hostname}:8000`;
+  }
+  return "http://localhost:8000";
+}
+
+function getPublicWsBase(): string {
+  if (process.env.NEXT_PUBLIC_WS_BASE_URL) {
+    return process.env.NEXT_PUBLIC_WS_BASE_URL;
+  }
+  if (typeof window !== "undefined") {
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${window.location.hostname}:8000`;
+  }
+  return "ws://localhost:8000";
+}
+
 type PipelineState = {
   stage: string;
   endpointDecision: string;
@@ -52,16 +69,6 @@ type PipelineState = {
   backendTotalMs: number | null;
   ttsProvider: string;
   ttsMode: string;
-};
-
-type BargeInTelemetry = {
-  stage: string;
-  lastVadScore: number | null;
-  lastSpeechScore: number | null;
-  candidateCount: number;
-  rejectCount: number;
-  interruptCount: number;
-  lastUpdatedAt: number | null;
 };
 
 type AudioProcessingState = {
@@ -78,6 +85,7 @@ type QuickReviewDraft = {
   prompt: string;
   response: string;
   chosenAnswer: string;
+  approved: string;
   qualityScore: number;
   policyScore: number;
   uncertaintyScore: number;
@@ -110,16 +118,6 @@ const DEFAULT_PIPELINE: PipelineState = {
   ttsMode: "-",
 };
 
-const DEFAULT_BARGE_IN: BargeInTelemetry = {
-  stage: "Idle",
-  lastVadScore: null,
-  lastSpeechScore: null,
-  candidateCount: 0,
-  rejectCount: 0,
-  interruptCount: 0,
-  lastUpdatedAt: null,
-};
-
 const DEFAULT_AUDIO_PROCESSING: AudioProcessingState = {
   echoCancellation: null,
   noiseSuppression: null,
@@ -145,7 +143,6 @@ export function LiveMonitorConsole({
   );
   const [partialTranscript, setPartialTranscript] = useState("");
   const [pipeline, setPipeline] = useState<PipelineState>(DEFAULT_PIPELINE);
-  const [bargeIn, setBargeIn] = useState<BargeInTelemetry>(DEFAULT_BARGE_IN);
   const [audioProcessing, setAudioProcessing] = useState<AudioProcessingState>(DEFAULT_AUDIO_PROCESSING);
   const [connectionState, setConnectionState] = useState<"Ready" | "Reconnecting...">("Reconnecting...");
   const [micState, setMicState] = useState<"idle" | "recording" | "error">("idle");
@@ -182,14 +179,12 @@ export function LiveMonitorConsole({
   const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
   const utterancePendingRef = useRef(false);
   const firstTokenSeenRef = useRef(false);
-  const interactionModeRef = useRef<"listening" | "processing" | "speaking" | "interrupt_candidate">("listening");
+  const interactionModeRef = useRef<"listening" | "processing" | "speaking">("listening");
   const activePlaybackTokenRef = useRef<string | null>(null);
   const invalidatedPlaybackTokensRef = useRef<Set<string>>(new Set());
   const activeBufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const activeHtmlAudioRef = useRef<HTMLAudioElement | null>(null);
   const playbackFallbackTimersRef = useRef<Map<string, number>>(new Map());
-  const localInterruptTriggeredRef = useRef(false);
-  const interruptIdleTimerRef = useRef<number | null>(null);
   const finalizeSyncTimerRef = useRef<number | null>(null);
 
   const isOnline = connectionState === "Ready";
@@ -303,6 +298,7 @@ export function LiveMonitorConsole({
       prompt: findNearestUserPrompt(turns, turn.id),
       response: turn.content,
       chosenAnswer: "",
+      approved: "pending",
       qualityScore: 2,
       policyScore: 2,
       uncertaintyScore: 2,
@@ -315,6 +311,10 @@ export function LiveMonitorConsole({
 
   function updateQuickReviewDraft<K extends keyof QuickReviewDraft>(key: K, value: QuickReviewDraft[K]) {
     setQuickReviewDraft((current) => (current ? { ...current, [key]: value } : current));
+  }
+
+  function setQuickReviewApproval(nextApproved: "approved" | "pending" | "rejected") {
+    updateQuickReviewDraft("approved", nextApproved);
   }
 
   async function saveQuickReview() {
@@ -332,13 +332,13 @@ export function LiveMonitorConsole({
         expected_response: quickReviewDraft.chosenAnswer,
         notes: quickReviewDraft.notes,
         decision: "respond",
-        approved: "pending",
+        approved: quickReviewDraft.approved,
         topic: "general",
         manual_quality_score: quickReviewDraft.qualityScore,
         manual_policy_score: quickReviewDraft.policyScore,
         manual_uncertainty_score: quickReviewDraft.uncertaintyScore,
       });
-      setQuickReviewMessage("Review kaydi olusturuldu.");
+      setQuickReviewMessage("Review kaydı oluşturuldu.");
       window.setTimeout(() => {
         setQuickReviewOpen(false);
         setQuickReviewDraft(null);
@@ -465,13 +465,6 @@ export function LiveMonitorConsole({
     return audioContextRef.current;
   }
 
-  function clearInterruptIdlePrompt() {
-    if (interruptIdleTimerRef.current !== null) {
-      window.clearTimeout(interruptIdleTimerRef.current);
-      interruptIdleTimerRef.current = null;
-    }
-  }
-
   function clearFinalizeSyncTimer() {
     if (finalizeSyncTimerRef.current !== null) {
       window.clearTimeout(finalizeSyncTimerRef.current);
@@ -481,7 +474,7 @@ export function LiveMonitorConsole({
 
   async function syncSessionDetail(sessionId: string) {
     try {
-      const response = await fetch(`${API_BASE}/api/sessions/${sessionId}`, { cache: "no-store" });
+      const response = await fetch(`${getPublicApiBase()}/api/sessions/${sessionId}`, { cache: "no-store" });
       if (!response.ok) {
         return;
       }
@@ -504,26 +497,6 @@ export function LiveMonitorConsole({
     }
   }
 
-  function scheduleInterruptIdlePrompt() {
-    clearInterruptIdlePrompt();
-    interruptIdleTimerRef.current = window.setTimeout(() => {
-      interruptIdleTimerRef.current = null;
-      if (
-        !mediaStreamRef.current ||
-        interactionModeRef.current !== "listening" ||
-        partialTranscriptRef.current.trim() ||
-        utterancePendingRef.current
-      ) {
-        return;
-      }
-      setPipeline((current) => ({
-        ...current,
-        stage: "Your turn",
-      }));
-      void speakText(INTERRUPT_IDLE_PROMPT_TEXT);
-    }, INTERRUPT_IDLE_PROMPT_MS);
-  }
-
   function acceptPlaybackToken(playbackToken: string) {
     if (!playbackToken) {
       return true;
@@ -542,21 +515,6 @@ export function LiveMonitorConsole({
     if (!playbackToken || activePlaybackTokenRef.current === playbackToken) {
       activePlaybackTokenRef.current = null;
     }
-  }
-
-  function updateBargeInTelemetry(payload: Record<string, unknown>) {
-    const stage = String(payload.stage ?? "Idle");
-    const vadScore = payload.vad_score === null || payload.vad_score === undefined ? null : Number(payload.vad_score);
-    const speechScore = payload.speech_score === null || payload.speech_score === undefined ? null : Number(payload.speech_score);
-    setBargeIn((current) => ({
-      stage,
-      lastVadScore: vadScore ?? current.lastVadScore,
-      lastSpeechScore: speechScore ?? current.lastSpeechScore,
-      candidateCount: current.candidateCount + (stage === "gate1_candidate" ? 1 : 0),
-      rejectCount: current.rejectCount + (stage === "rejected" ? 1 : 0),
-      interruptCount: current.interruptCount + (stage === "interrupt_confirmed" ? 1 : 0),
-      lastUpdatedAt: Date.now(),
-    }));
   }
 
   function scheduleReconnect() {
@@ -651,7 +609,6 @@ export function LiveMonitorConsole({
 
       if (incoming.type === "transcript.partial") {
         clearFinalizeSyncTimer();
-        clearInterruptIdlePrompt();
         const text = String(incoming.payload.text ?? "");
         lastTranscriptAtRef.current = performance.now();
         const sttPartialMs = turnStartedAtRef.current ? Math.round(performance.now() - turnStartedAtRef.current) : null;
@@ -666,7 +623,6 @@ export function LiveMonitorConsole({
 
       if (incoming.type === "transcript.final") {
         clearFinalizeSyncTimer();
-        clearInterruptIdlePrompt();
         const text = chooseCommittedTranscript(
           String(incoming.payload.text ?? "").trim(),
           partialTranscriptRef.current.trim()
@@ -675,10 +631,8 @@ export function LiveMonitorConsole({
         responseStartedAtRef.current = performance.now();
         firstTokenSeenRef.current = false;
         activePlaybackTokenRef.current = null;
-        localInterruptTriggeredRef.current = false;
         interactionModeRef.current = "processing";
         resetTurnTracking();
-        setBargeIn((current) => ({ ...current, stage: "STT finalizing" }));
         setPipeline((current) => ({
           ...current,
           stage: "LLM review",
@@ -699,19 +653,6 @@ export function LiveMonitorConsole({
               phaseLabel: endpointDecisionRef.current === "Waiting" ? "STT final" : endpointDecisionRef.current,
             }),
           ]);
-        }
-        return;
-      }
-
-      if (incoming.type === "barge_in.telemetry") {
-        updateBargeInTelemetry(incoming.payload);
-        const stage = String(incoming.payload.stage ?? "");
-        if (stage === "collecting_post_interrupt") {
-          setPipeline((current) => ({ ...current, stage: "Voice transcribing" }));
-        } else if (stage === "rejected") {
-          setPipeline((current) => ({ ...current, stage: "Interrupt rejected" }));
-        } else if (stage === "gate1_candidate") {
-          setPipeline((current) => ({ ...current, stage: "Gate 1 candidate" }));
         }
         return;
       }
@@ -738,7 +679,6 @@ export function LiveMonitorConsole({
 
       if (incoming.type === "main.response") {
         clearFinalizeSyncTimer();
-        clearInterruptIdlePrompt();
         const playbackToken = String(incoming.payload.playback_token ?? "");
         if (!acceptPlaybackToken(playbackToken)) {
           return;
@@ -746,7 +686,6 @@ export function LiveMonitorConsole({
         const text = String(incoming.payload.text ?? "");
         const hasInlineAudio = typeof incoming.payload.audio_b64 === "string" && incoming.payload.audio_b64.length > 0;
         const delivery = hasInlineAudio ? "inline" : typeof incoming.payload.delivery === "string" ? incoming.payload.delivery : "inline";
-        localInterruptTriggeredRef.current = false;
         const totalMs = responseStartedAtRef.current ? Math.round(performance.now() - responseStartedAtRef.current) : null;
         interactionModeRef.current = "speaking";
         if (delivery !== "webrtc") {
@@ -806,48 +745,14 @@ export function LiveMonitorConsole({
         return;
       }
 
-      if (incoming.type === "system.interrupt_candidate") {
-        if (interactionModeRef.current === "speaking") {
-          interactionModeRef.current = "interrupt_candidate";
-          setPipeline((current) => ({
-            ...current,
-            stage: "Gate 1 candidate",
-          }));
-        }
-        return;
-      }
-
-      if (incoming.type === "system.interrupt") {
-        clearFinalizeSyncTimer();
-        clearInterruptIdlePrompt();
-        const playbackToken = String(incoming.payload.playback_token ?? "");
-        if (playbackToken) {
-          invalidatedPlaybackTokensRef.current.add(playbackToken);
-        }
-        clearPlaybackFallback(playbackToken);
-        stopActivePlayback();
-        resetPlaybackToken(playbackToken);
-        localInterruptTriggeredRef.current = true;
-        interactionModeRef.current = "listening";
-        utterancePendingRef.current = false;
-        setPipeline((current) => ({
-          ...current,
-          stage: "Your turn",
-        }));
-        scheduleInterruptIdlePrompt();
-        return;
-      }
-
       if (incoming.type === "handoff.triggered") {
         clearFinalizeSyncTimer();
-        clearInterruptIdlePrompt();
         const playbackToken = String(incoming.payload.playback_token ?? "");
         if (!acceptPlaybackToken(playbackToken)) {
           return;
         }
         const hasInlineAudio = typeof incoming.payload.audio_b64 === "string" && incoming.payload.audio_b64.length > 0;
         const delivery = hasInlineAudio ? "inline" : typeof incoming.payload.delivery === "string" ? incoming.payload.delivery : "inline";
-        localInterruptTriggeredRef.current = false;
         interactionModeRef.current = "speaking";
         utterancePendingRef.current = false;
         if (delivery !== "webrtc") {
@@ -907,7 +812,7 @@ export function LiveMonitorConsole({
 
     setConnectionState("Reconnecting...");
     connectPromiseRef.current = new Promise<WebSocket>((resolve, reject) => {
-      const ws = new WebSocket(`${WS_BASE}/ws/live-session`);
+      const ws = new WebSocket(`${getPublicWsBase()}/ws/live-session`);
       socketRef.current = ws;
       attachSocketListeners(ws);
 
@@ -956,7 +861,6 @@ export function LiveMonitorConsole({
       stopMicrophoneCapture(false, "unmount").catch(() => null);
       clearPlaybackFallback();
       clearFinalizeSyncTimer();
-      clearInterruptIdlePrompt();
       if (reconnectTimerRef.current !== null) {
         window.clearTimeout(reconnectTimerRef.current);
         reconnectTimerRef.current = null;
@@ -1011,13 +915,11 @@ export function LiveMonitorConsole({
     lastWordGrowthAtRef.current = 0;
     lastWordSnapshotRef.current = "";
     setPipeline({ ...DEFAULT_PIPELINE, stage: "Listening" });
-    setBargeIn(DEFAULT_BARGE_IN);
     utterancePendingRef.current = false;
     firstTokenSeenRef.current = false;
     interactionModeRef.current = "listening";
     activePlaybackTokenRef.current = null;
     invalidatedPlaybackTokensRef.current.clear();
-    clearInterruptIdlePrompt();
     setSessions((current) =>
       upsertSession(current, sessionId, {
         state: "LIVE",
@@ -1036,7 +938,7 @@ export function LiveMonitorConsole({
 
     setLoadingSessionId(sessionId);
     try {
-      const response = await fetch(`${API_BASE}/api/sessions/${sessionId}`, { cache: "no-store" });
+      const response = await fetch(`${getPublicApiBase()}/api/sessions/${sessionId}`, { cache: "no-store" });
       if (!response.ok) {
         throw new Error("Session detail request failed");
       }
@@ -1046,7 +948,6 @@ export function LiveMonitorConsole({
       setTurns(detail.turns.map((turn, index) => ({ ...turn, id: `${turn.created_at}-${index}`, source_turn_id: turn.id, status: "final" })));
       updatePartialTranscript("");
       setPipeline(DEFAULT_PIPELINE);
-      setBargeIn(DEFAULT_BARGE_IN);
     } catch {
       setMicError("Failed to load session history.");
     } finally {
@@ -1064,7 +965,6 @@ export function LiveMonitorConsole({
     if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN || !activeSessionId || utterancePendingRef.current) {
       return;
     }
-    clearInterruptIdlePrompt();
     utterancePendingRef.current = true;
     interactionModeRef.current = "processing";
     responseStartedAtRef.current = performance.now();
@@ -1188,7 +1088,6 @@ export function LiveMonitorConsole({
     if (micState !== "error") {
       setMicState("idle");
     }
-    clearInterruptIdlePrompt();
     utterancePendingRef.current = false;
     interactionModeRef.current = "listening";
     activePlaybackTokenRef.current = null;
@@ -1238,7 +1137,7 @@ export function LiveMonitorConsole({
         <div className="flex items-start gap-5">
           <div className="space-y-3">
             <div className="space-y-1.5">
-              <h2 className="text-[2.7rem] font-semibold leading-none tracking-tight text-slate-950 sm:text-[3.35rem]">
+              <h2 className="text-[2.7rem] font-semibold leading-none text-slate-950 sm:text-[3.35rem]">
                 RTC Agent
               </h2>
             </div>
@@ -1263,8 +1162,8 @@ export function LiveMonitorConsole({
       <div className="mt-5 space-y-5">
         <PipelineRoadmap pipeline={pipeline} />
 
-        <div className="grid gap-5 xl:grid-cols-[19.5rem_minmax(0,1fr)]">
-          <div className="rounded-[2rem] border border-border/70 bg-background/65 p-5">
+        <div className="grid gap-5 xl:grid-cols-[21rem_minmax(0,1fr)]">
+          <div className="rounded-[2rem] border border-border/70 bg-background/65 p-6">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="text-lg font-semibold text-foreground">Sessions</p>
@@ -1293,7 +1192,7 @@ export function LiveMonitorConsole({
                       <span className="truncate text-sm font-semibold text-foreground">
                         {sessionAliasMap.get(session.id) ?? "Session"}
                       </span>
-                      <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] uppercase tracking-[0.18em] text-foreground">
+                      <Badge variant="outline" className="rounded-full border-border/70 bg-background/70 px-2.5 py-1 text-[11px] uppercase text-foreground">
                         {session.state}
                       </Badge>
                     </div>
@@ -1309,7 +1208,7 @@ export function LiveMonitorConsole({
 
           <div className="rounded-[2rem] border border-border/70 bg-background/65 p-4">
             <div className="mb-4 flex items-center justify-between gap-3">
-              <div className="flex items-center justify-between gap-3">
+              <div>
                 <div>
                   <p className="text-lg font-semibold text-foreground">Live chat</p>
                   <p className="text-sm text-muted-foreground">
@@ -1317,10 +1216,10 @@ export function LiveMonitorConsole({
                     {chatHasMoreBelow ? " Scroll down for the latest replies." : chatHasOverflow ? " You can scroll to inspect the full thread." : ""}
                   </p>
                 </div>
-                <Badge variant="outline" className="rounded-full px-4 py-2 text-sm border-emerald-300/60 bg-emerald-100/70 text-emerald-900">
-                  Active
-                </Badge>
               </div>
+              <Badge variant="outline" className="shrink-0 rounded-full border-emerald-300/60 bg-emerald-100/70 px-4 py-2 text-sm text-emerald-900">
+                Active
+              </Badge>
             </div>
 
             <div ref={chatScrollAreaRef} className="relative">
@@ -1360,7 +1259,7 @@ export function LiveMonitorConsole({
                                 {turn.phase_label}
                               </span>
                             ) : null}
-                            <span className="text-[11px] uppercase tracking-[0.24em] opacity-60">{turn.route ?? "n/a"}</span>
+                            <span className="text-[11px] uppercase opacity-60">{turn.route ?? "n/a"}</span>
                             {turn.role === "ASSISTANT" || turn.role === "HANDOFF" ? (
                               <span className="rounded-full border border-current/15 px-2 py-1 text-[11px] font-medium opacity-70">
                                 Review
@@ -1447,7 +1346,18 @@ export function LiveMonitorConsole({
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-xs font-semibold text-slate-950">Expected answer</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-950">Expected answer</div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => updateQuickReviewDraft("chosenAnswer", quickReviewDraft.response)}
+                      className="border-slate-300 bg-white text-slate-900"
+                    >
+                      Copy agent response
+                    </Button>
+                  </div>
                   <Textarea
                     value={quickReviewDraft.chosenAnswer}
                     onChange={(event) => updateQuickReviewDraft("chosenAnswer", event.target.value)}
@@ -1475,22 +1385,70 @@ export function LiveMonitorConsole({
                   />
                 </div>
 
-                {(quickReviewError || quickReviewMessage) && (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-semibold text-slate-950">Approval</div>
                   <div className="flex flex-wrap gap-2">
-                    {quickReviewError ? <Badge variant="destructive">{quickReviewError}</Badge> : null}
-                    {quickReviewMessage ? (
-                      <Badge variant="secondary" className="gap-2">
-                        <HugeiconsIcon icon={CheckmarkCircle02Icon} strokeWidth={1.8} className="size-3.5" />
-                        {quickReviewMessage}
-                      </Badge>
-                    ) : null}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setQuickReviewApproval("approved")}
+                      className={
+                        quickReviewDraft.approved === "approved"
+                          ? "border-emerald-300 bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
+                          : "border-slate-300 bg-white text-slate-900"
+                      }
+                    >
+                      Approve
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setQuickReviewApproval("pending")}
+                      className={
+                        quickReviewDraft.approved === "pending"
+                          ? "border-slate-300 bg-slate-200 text-slate-900 hover:bg-slate-300"
+                          : "border-slate-300 bg-white text-slate-900"
+                      }
+                    >
+                      Pending
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setQuickReviewApproval("rejected")}
+                      className={
+                        quickReviewDraft.approved === "rejected"
+                          ? "border-red-300 bg-red-100 text-red-900 hover:bg-red-200"
+                          : "border-slate-300 bg-white text-slate-900"
+                      }
+                    >
+                      Reject
+                    </Button>
                   </div>
-                )}
+                </div>
+
+                {quickReviewError ? (
+                  <div className="flex flex-wrap gap-2">
+                    <Badge variant="destructive">{quickReviewError}</Badge>
+                  </div>
+                ) : null}
               </div>
             </div>
           ) : null}
 
-          <DialogFooter>
+          <DialogFooter className="sm:justify-between">
+            <div className="flex min-h-9 items-center">
+              {quickReviewMessage ? (
+                <Badge variant="secondary" className="gap-2">
+                  <HugeiconsIcon icon={CheckmarkCircle02Icon} strokeWidth={1.8} className="size-3.5" />
+                  {quickReviewMessage}
+                </Badge>
+              ) : null}
+            </div>
+            <div className="flex flex-col-reverse gap-2 sm:flex-row">
             <Button
               type="button"
               variant="outline"
@@ -1506,6 +1464,7 @@ export function LiveMonitorConsole({
             <Button type="button" className="bg-slate-950 text-white hover:bg-slate-800" onClick={() => void saveQuickReview()} disabled={isSavingQuickReview || !quickReviewDraft}>
               {isSavingQuickReview ? "Saving..." : "Save to review"}
             </Button>
+            </div>
           </DialogFooter>
         </DialogContent>
       </Dialog>

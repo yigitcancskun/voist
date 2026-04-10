@@ -5,7 +5,6 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from src.core.config import Settings
 from src.db.session import create_engine, create_session_factory
 from src.services.audio_storage import AudioStorageService
-from src.services.barge_in import BargeInEngine
 from src.services.handoff import HandoffService
 from src.services.llm import LLMService
 from src.services.live_session import LiveSessionService
@@ -30,7 +29,6 @@ class ServiceContainer:
     vector_store: VectorStoreService
     retrieval_service: RetrievalService
     handoff_service: HandoffService
-    barge_in: BargeInEngine
     speech_segmenter: SpeechSegmenter
     orchestrator: SessionOrchestrator
     live_session: LiveSessionService
@@ -48,7 +46,6 @@ def build_container(settings: Settings) -> ServiceContainer:
     retrieval_service = RetrievalService(settings, vector_store)
     handoff_service = HandoffService(settings)
     vad_service = build_vad_service(settings)
-    barge_in = BargeInEngine(settings, vad_service=vad_service)
     speech_segmenter = SpeechSegmenter(settings, vad_service=vad_service)
     orchestrator = SessionOrchestrator(
         llm_service,
@@ -69,7 +66,6 @@ def build_container(settings: Settings) -> ServiceContainer:
         vector_store=vector_store,
         retrieval_service=retrieval_service,
         handoff_service=handoff_service,
-        barge_in=barge_in,
         speech_segmenter=speech_segmenter,
         orchestrator=orchestrator,
         live_session=None,  # type: ignore[arg-type]

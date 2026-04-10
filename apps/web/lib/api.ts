@@ -1,8 +1,7 @@
 import {
   DecisionCase,
-  EvaluationRun,
+  DpoExportCreatePayload,
   ExportBatch,
-  ReplayEvaluationCreatePayload,
   RTCIceCandidatePayload,
   RTCSessionDescriptionPayload,
   SftExportCreatePayload,
@@ -12,12 +11,30 @@ import {
   SessionSummary,
 } from "@/lib/types";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+const API_FETCH_TIMEOUT_MS = 2500;
+
+function getApiBase(): string {
+  if (typeof window === "undefined") {
+    return process.env.INTERNAL_API_BASE_URL ?? process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+  }
+  if (process.env.NEXT_PUBLIC_API_BASE_URL) {
+    return process.env.NEXT_PUBLIC_API_BASE_URL;
+  }
+  return `${window.location.protocol}//${window.location.hostname}:8000`;
+}
+
+function createTimeoutSignal(timeoutMs: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== "undefined" && "timeout" in AbortSignal) {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return undefined;
+}
 
 async function fetchJson<T>(path: string): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
+  const response = await fetch(`${getApiBase()}${path}`, {
     next: { revalidate: 0 },
     cache: "no-store",
+    signal: createTimeoutSignal(API_FETCH_TIMEOUT_MS),
   });
 
   if (!response.ok) {
@@ -66,7 +83,7 @@ export async function updateReviewCase(
   caseId: number,
   payload: ReviewCaseUpdatePayload
 ): Promise<DecisionCase> {
-  const response = await fetch(`${API_BASE}/api/review-cases/${caseId}`, {
+  const response = await fetch(`${getApiBase()}/api/review-cases/${caseId}`, {
     method: "PATCH",
     headers: {
       "Content-Type": "application/json",
@@ -81,7 +98,7 @@ export async function updateReviewCase(
 }
 
 export async function createReviewCase(payload: ReviewCaseCreatePayload): Promise<DecisionCase> {
-  const response = await fetch(`${API_BASE}/api/review-cases`, {
+  const response = await fetch(`${getApiBase()}/api/review-cases`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -100,7 +117,7 @@ export async function getExportBatches(limit = 20): Promise<ExportBatch[]> {
 }
 
 export async function createSftExport(payload: SftExportCreatePayload): Promise<ExportBatch> {
-  const response = await fetch(`${API_BASE}/api/exports/sft`, {
+  const response = await fetch(`${getApiBase()}/api/exports/sft`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -114,14 +131,8 @@ export async function createSftExport(payload: SftExportCreatePayload): Promise<
   return response.json() as Promise<ExportBatch>;
 }
 
-export async function getEvaluationRuns(limit = 20): Promise<EvaluationRun[]> {
-  return fetchJson<EvaluationRun[]>(`/api/evaluations?limit=${limit}`);
-}
-
-export async function createReplayEvaluation(
-  payload: ReplayEvaluationCreatePayload
-): Promise<EvaluationRun> {
-  const response = await fetch(`${API_BASE}/api/evaluations/replay`, {
+export async function createDpoExport(payload: DpoExportCreatePayload): Promise<ExportBatch> {
+  const response = await fetch(`${getApiBase()}/api/exports/dpo`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -130,16 +141,16 @@ export async function createReplayEvaluation(
   });
   if (!response.ok) {
     const detail = await response.text().catch(() => "");
-    throw new Error(detail || "Replay evaluation failed");
+    throw new Error(detail || "DPO export failed");
   }
-  return response.json() as Promise<EvaluationRun>;
+  return response.json() as Promise<ExportBatch>;
 }
 
 export async function createRtcAnswer(
   sessionId: string,
   offer: RTCSessionDescriptionPayload
 ): Promise<RTCSessionDescriptionPayload> {
-  const response = await fetch(`${API_BASE}/api/rtc/sessions/${sessionId}/offer`, {
+  const response = await fetch(`${getApiBase()}/api/rtc/sessions/${sessionId}/offer`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -157,7 +168,7 @@ export async function sendRtcIceCandidate(
   sessionId: string,
   candidate: RTCIceCandidatePayload
 ): Promise<void> {
-  const response = await fetch(`${API_BASE}/api/rtc/sessions/${sessionId}/ice-candidate`, {
+  const response = await fetch(`${getApiBase()}/api/rtc/sessions/${sessionId}/ice-candidate`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -170,7 +181,7 @@ export async function sendRtcIceCandidate(
 }
 
 export async function closeRtcSession(sessionId: string): Promise<void> {
-  await fetch(`${API_BASE}/api/rtc/sessions/${sessionId}`, {
+  await fetch(`${getApiBase()}/api/rtc/sessions/${sessionId}`, {
     method: "DELETE",
   });
 }

@@ -1,10 +1,9 @@
 "use client"
 
 import Link from "next/link"
+import Image from "next/image"
 import type { Route } from "next"
 import { usePathname } from "next/navigation"
-import { HugeiconsIcon } from "@hugeicons/react"
-import { AiVoiceIcon } from "@hugeicons/core-free-icons"
 
 import {
   NavigationMenu,
@@ -18,7 +17,6 @@ import { cn } from "@/lib/utils"
 const NAV_ITEMS = [
   { href: "/rtc", label: "RTC" },
   { href: "/review", label: "Review" },
-  { href: "/evaluation", label: "Evaluation" },
   { href: "/exports", label: "Exports" },
 ] as const
 
@@ -28,9 +26,15 @@ export function TopNavigation() {
   return (
     <div className="sticky top-0 z-40 border-b border-border/60 bg-background/85 backdrop-blur">
       <div className="mx-auto flex w-full max-w-[1600px] items-center justify-between gap-4 px-4 py-4 md:px-6">
-        <div className="inline-flex items-center gap-3 rounded-full border border-border/70 bg-card/85 px-4 py-2 shadow-sm">
-          <HugeiconsIcon icon={AiVoiceIcon} strokeWidth={1.8} className="text-primary" />
-          <span className="text-base font-semibold tracking-tight text-foreground">voist</span>
+        <div className="inline-flex items-center justify-center min-w-[7.5rem]">
+          <Image
+            src="/voist-logo.svg"
+            alt="voist"
+            width={92}
+            height={33}
+            className="h-8 w-auto"
+            priority
+          />
         </div>
         <NavigationMenu viewport={false}>
           <NavigationMenuList>

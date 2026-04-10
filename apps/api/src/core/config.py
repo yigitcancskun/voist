@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     agent_bank_name: str = "Demo Bank"
 
     database_url: str = Field(
-        default="postgresql+asyncpg://postgres:postgres@localhost:5432/big_brother",
+        default="postgresql+asyncpg://postgres:postgres@localhost:5432/voist",
         validation_alias=AliasChoices("DATABASE_URL"),
     )
 
@@ -49,15 +49,6 @@ class Settings(BaseSettings):
     qdrant_rag_collection: str = "rag_documents"
     qdrant_conversation_collection: str = "conversation_turns"
 
-    barge_in_enabled: bool = False
-    barge_in_ring_buffer_ms: int = 420
-    barge_in_pre_roll_ms: int = 180
-    barge_in_vad_frame_ms: int = 20
-    barge_in_vad_threshold: float = 0.56
-    barge_in_positive_frames_required: int = 2
-    barge_in_negative_frames_required: int = 4
-    barge_in_gate2_window_ms: int = 220
-    barge_in_speech_threshold: float = 0.46
     rtc_enabled: bool = True
     vad_provider: str = "silero"
     silero_vad_enabled: bool = True

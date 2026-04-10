@@ -182,7 +182,7 @@ wheels = [
 ]
 
 [[package]]
-name = "big-brother-api"
+name = "voist-api"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

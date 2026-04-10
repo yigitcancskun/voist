@@ -141,40 +141,11 @@ class SFTExportCreateBody(BaseModel):
     topics: list[str] | None = None
 
 
-class EvaluationRunItemRead(BaseModel):
-    id: int
-    case_id: int
-    expected_decision: str
-    predicted_decision: str
-    expected_topic: str
-    predicted_topic: str
-    matched: bool
-    details_json: dict[str, Any] = Field(default_factory=dict, validation_alias="details_json")
-    created_at: datetime
-
-    model_config = {"from_attributes": True}
-
-
-class EvaluationRunRead(BaseModel):
-    id: int
-    kind: str
-    created_by: str
-    filters_json: dict[str, Any] = Field(default_factory=dict, validation_alias="filters_json")
-    case_count: int
-    match_count: int
-    accuracy: float
-    summary_json: dict[str, Any] = Field(default_factory=dict, validation_alias="summary_json")
-    created_at: datetime
-    items: list[EvaluationRunItemRead] = []
-
-    model_config = {"from_attributes": True}
-
-
-class ReplayEvaluationCreateBody(BaseModel):
+class DPOExportCreateBody(BaseModel):
     created_by: str = ""
-    approved: str | None = None
+    approved: str = "approved"
     topics: list[str] | None = None
-    limit: int = 50
+    mode: Literal["train", "debug"] = "train"
 
 
 class SessionStartMetadata(BaseModel):

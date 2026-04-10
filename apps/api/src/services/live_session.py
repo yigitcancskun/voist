@@ -70,59 +70,16 @@ class LiveSessionService:
                 return
 
             agent_speaking = self.container.orchestrator.is_agent_speaking(session.id)
-            interrupt_confirmed = False
             segment_result = self.container.speech_segmenter.process_chunk(
                 session.id,
                 audio_bytes,
-                agent_speaking=agent_speaking and self.container.settings.barge_in_enabled,
             )
-            if segment_result.interrupt_detected:
-                interrupt_confirmed = True
-                playback_token = self.container.orchestrator.interrupt_response(session.id)
-                self.container.rtc_service.interrupt_playback(session.id)
-                self.audio_buffers[session.id] = bytearray(segment_result.active_audio)
-                self.raw_audio_buffers[session.id] = bytearray(segment_result.active_audio)
-                self.partial_transcript_text[session.id] = ""
-                self.partial_transcript_bytes[session.id] = 0
-                self.partial_transcript_at[session.id] = 0.0
-                await publish(
-                    OutboundEvent(
-                        type="barge_in.telemetry",
-                        session_id=session.id,
-                        payload={
-                            "stage": "interrupt_confirmed",
-                            "timestamp_ms": int(time.time() * 1000),
-                            "vad_score": segment_result.interrupt_score,
-                            "speech_score": segment_result.interrupt_score,
-                        },
-                    )
-                )
-                await publish(
-                    OutboundEvent(
-                        type="system.interrupt",
-                        session_id=session.id,
-                        payload={
-                            "timestamp_ms": int(time.time() * 1000),
-                            "reason": "vad_speech_start",
-                            "speech_score": segment_result.interrupt_score,
-                            "playback_token": playback_token,
-                        },
-                    )
-                )
 
             partial_text = ""
-            if not agent_speaking or interrupt_confirmed:
+            if not agent_speaking:
                 self.audio_buffers[session.id] = bytearray(segment_result.active_audio)
                 self.raw_audio_buffers[session.id] = bytearray(segment_result.active_audio)
                 completed_segments.extend(segment_result.completed_segments)
-                if interrupt_confirmed:
-                    await publish(
-                        OutboundEvent(
-                            type="barge_in.telemetry",
-                            session_id=session.id,
-                            payload={"stage": "collecting_post_interrupt"},
-                        )
-                    )
                 partial_text = await self._maybe_emit_partial_transcript(session.id, publish)
             decision = self.container.handoff_service.evaluate(partial_text if partial_text else None)
             if decision.triggered:
@@ -148,13 +105,6 @@ class LiveSessionService:
             self.audio_buffers[session_id] = bytearray(segment_audio)
             self.raw_audio_buffers[session_id] = bytearray(segment_audio)
             await self.finalize_transcript(session_id, "", publish)
-            await publish(
-                OutboundEvent(
-                    type="barge_in.telemetry",
-                    session_id=session_id,
-                    payload={"stage": "finalized"},
-                )
-            )
 
     async def publish_partial_transcript(self, session_id: str, text: str, publish) -> None:
         await publish(
@@ -281,25 +231,6 @@ class LiveSessionService:
             self.container.speech_segmenter.reset_session(session.id)
             self.last_final_transcript_signature.pop(session.id, None)
             self.last_final_transcript_at.pop(session.id, None)
-
-    async def _publish_barge_in(self, session_id: str, event, publish) -> None:
-        stage_map = {
-            "candidate": "gate1_candidate",
-            "rejected": "rejected",
-            "interrupt": "interrupt_confirmed",
-        }
-        await publish(
-            OutboundEvent(
-                type="barge_in.telemetry",
-                session_id=session_id,
-                payload={
-                    "stage": stage_map.get(event.kind, event.kind),
-                    "timestamp_ms": event.timestamp_ms,
-                    "vad_score": event.vad_score,
-                    "speech_score": event.speech_score,
-                },
-            )
-        )
 
     async def _maybe_emit_partial_transcript(self, session_id: str, publish) -> str:
         buffer = self.audio_buffers.get(session_id)

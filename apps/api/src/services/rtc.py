@@ -221,12 +221,6 @@ class RTCService:
         for session_id in list(self._sessions):
             await self.close_session(session_id)
 
-    def interrupt_playback(self, session_id: str) -> None:
-        session = self._sessions.get(session_id)
-        if session is None:
-            return
-        session.outbound_track.clear()
-
     async def _consume_remote_audio(self, session_id: str, track, publish) -> None:
         while True:
             try:

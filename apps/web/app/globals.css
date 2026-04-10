@@ -6,11 +6,10 @@
 @layer base {
   .theme {
     --font-heading: var(--font-sans);
-    --font-sans: var(--font-sans);
     --font-mono: var(--font-mono);
   }
   :root {
-    --font-sans: "Inter", "SF Pro Display", "Segoe UI", sans-serif;
+    --font-sans: "Plus Jakarta Sans", "Segoe UI", sans-serif;
     --font-mono: "IBM Plex Mono", "SF Mono", "Menlo", monospace;
     --background: oklch(0.98 0.008 220);
     --foreground: oklch(0.23 0.02 238);

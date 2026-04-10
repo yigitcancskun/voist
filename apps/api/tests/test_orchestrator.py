@@ -9,7 +9,7 @@ from src.core.config import Settings
 from src.schemas.session import OutboundEvent
 from src.services.handoff import HandoffService
 from src.services.session_orchestrator import SessionOrchestrator
-from src.services.tts import TTSSimulator
+from src.services.tts import SynthesizedUtterance, TTSSimulator
 
 
 class FakeRetrievalService:
@@ -59,6 +59,32 @@ class FakeVectorStore:
 class FakeToxicityClassifier:
     def classify(self, text: str):
         return None
+
+
+class FakeRTCService:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str]] = []
+
+    async def enqueue_utterance(self, session_id: str, playback_token: str, utterance, publish) -> bool:
+        self.calls.append((session_id, playback_token, utterance.route))
+        return True
+
+
+class FakeAudioTTSService:
+    def __init__(self, route_to_audio: dict[str, bytes] | None = None) -> None:
+        self.route_to_audio = route_to_audio or {
+            "main": b"fake-main-audio",
+            "handoff": b"fake-handoff-audio",
+        }
+
+    async def synthesize(self, text: str, route: str) -> SynthesizedUtterance:
+        return SynthesizedUtterance(
+            text=text,
+            route=route,
+            audio_bytes=self.route_to_audio.get(route),
+            content_type="audio/wav",
+            provider="fake-tts",
+        )
 
 
 @pytest.mark.asyncio
@@ -278,6 +304,107 @@ async def test_orchestrator_converts_llm_handoff_phrase_into_system_handoff():
     assert len(decision_cases) == 1
     assert decision_cases[0].decision == "handoff"
     assert decision_cases[0].response.startswith("Tamam, sizi canlı temsilciye aktarıyorum")
-    assert len(assessments) == 1
-    assert assessments[0].decision == "handoff"
-    assert assessments[0].summary_reason == "Assistant response proposed human handoff."
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_prefers_webrtc_delivery_for_main_response_when_audio_exists():
+    orchestrator = SessionOrchestrator(
+        llm_service=FakeLLMService(),
+        retrieval_service=FakeRetrievalService(),
+        tts_service=FakeAudioTTSService(),
+        handoff_service=HandoffService(Settings(), toxicity_classifier=FakeToxicityClassifier()),
+        audio_storage=FakeAudioStorage(),
+        vector_store=FakeVectorStore(),
+    )
+    orchestrator.rtc_service = FakeRTCService()
+    session = CallSession(id="test-session", consecutive_system_errors=0, low_confidence_stt_count=0)
+    events: list[OutboundEvent] = []
+
+    async def publish(event: OutboundEvent) -> None:
+        events.append(event)
+
+    class FakeAsyncSession:
+        def __init__(self):
+            self.values = []
+            self.next_id = 1
+
+        def add(self, value):
+            self.values.append(value)
+            return None
+
+        async def flush(self):
+            for value in self.values:
+                if getattr(value, "id", None) is None:
+                    value.id = self.next_id
+                    self.next_id += 1
+                if getattr(value, "created_at", None) is None:
+                    value.created_at = datetime.now(UTC)
+            return None
+
+    db = FakeAsyncSession()
+    await orchestrator.handle_transcript_final(
+        db=db,
+        session=session,
+        transcript="yardim eder misin",
+        stt_confidence=0.99,
+        publish=publish,
+    )
+
+    main_events = [event for event in events if event.type == "main.response"]
+    assert len(main_events) == 1
+    assert main_events[0].payload["delivery"] == "webrtc"
+    assert len(orchestrator.rtc_service.calls) == 1
+    assert orchestrator.rtc_service.calls[0][0] == session.id
+    assert orchestrator.rtc_service.calls[0][2] == "main"
+
+
+@pytest.mark.asyncio
+async def test_orchestrator_prefers_webrtc_delivery_for_handoff_when_audio_exists():
+    orchestrator = SessionOrchestrator(
+        llm_service=FakeLLMService(),
+        retrieval_service=FakeRetrievalService(),
+        tts_service=FakeAudioTTSService(),
+        handoff_service=HandoffService(Settings(), toxicity_classifier=FakeToxicityClassifier()),
+        audio_storage=FakeAudioStorage(),
+        vector_store=FakeVectorStore(),
+    )
+    orchestrator.rtc_service = FakeRTCService()
+    session = CallSession(id="test-session", consecutive_system_errors=0, low_confidence_stt_count=0)
+    events: list[OutboundEvent] = []
+
+    async def publish(event: OutboundEvent) -> None:
+        events.append(event)
+
+    class FakeAsyncSession:
+        def __init__(self):
+            self.values = []
+            self.next_id = 1
+
+        def add(self, value):
+            self.values.append(value)
+            return None
+
+        async def flush(self):
+            for value in self.values:
+                if getattr(value, "id", None) is None:
+                    value.id = self.next_id
+                    self.next_id += 1
+                if getattr(value, "created_at", None) is None:
+                    value.created_at = datetime.now(UTC)
+            return None
+
+    db = FakeAsyncSession()
+    await orchestrator.handle_transcript_final(
+        db=db,
+        session=session,
+        transcript="Beni hemen müşteri temsilcisine bağla",
+        stt_confidence=0.88,
+        publish=publish,
+    )
+
+    handoff_events = [event for event in events if event.type == "handoff.triggered"]
+    assert len(handoff_events) == 1
+    assert handoff_events[0].payload["delivery"] == "webrtc"
+    assert len(orchestrator.rtc_service.calls) == 1
+    assert orchestrator.rtc_service.calls[0][0] == session.id
+    assert orchestrator.rtc_service.calls[0][2] == "handoff"

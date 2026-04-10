@@ -11,22 +11,20 @@ from src.api.live_events import broadcast_event
 from src.core.container import ServiceContainer
 from src.models.audio import AudioAsset
 from src.models.call import CallSession, CallTurn
-from src.models.decision import DecisionAssessment, DecisionCase, EvaluationRun, ExportBatch
+from src.models.decision import DecisionAssessment, DecisionCase, ExportBatch
 from src.models.enums import TurnRole
 from src.schemas.session import (
     DecisionCaseCreateBody,
     DecisionCaseRead,
     DecisionCaseUpdateBody,
-    EvaluationRunRead,
+    DPOExportCreateBody,
     ExportBatchRead,
-    ReplayEvaluationCreateBody,
     RTCIceCandidateBody,
     RTCSessionDescriptionBody,
     SFTExportCreateBody,
     SessionDetail,
     SessionSummary,
 )
-from src.services.evaluator import EvaluationService
 from src.services.exporter import ExportService
 
 router = APIRouter(prefix="/api")
@@ -297,41 +295,19 @@ async def create_sft_export(
     return ExportBatchRead.model_validate(batch)
 
 
-@router.get("/evaluations", response_model=list[EvaluationRunRead])
-async def list_evaluation_runs(
-    limit: int = 25,
+@router.post("/exports/dpo", response_model=ExportBatchRead)
+async def create_dpo_export(
+    body: DPOExportCreateBody,
     db: AsyncSession = Depends(get_db),
-) -> list[EvaluationRunRead]:
-    result = await db.execute(
-        select(EvaluationRun)
-        .options(selectinload(EvaluationRun.items))
-        .order_by(EvaluationRun.created_at.desc())
-        .limit(max(1, min(limit, 100)))
-    )
-    return [EvaluationRunRead.model_validate(row) for row in result.scalars().all()]
-
-
-@router.post("/evaluations/replay", response_model=EvaluationRunRead)
-async def create_replay_evaluation(
-    body: ReplayEvaluationCreateBody,
-    container: ServiceContainer = Depends(get_container),
-    db: AsyncSession = Depends(get_db),
-) -> EvaluationRunRead:
-    evaluator = EvaluationService(container.handoff_service)
-    run = await evaluator.create_replay_run(
+) -> ExportBatchRead:
+    batch = await export_service.create_dpo_export(
         db,
         created_by=body.created_by,
-        approved=body.approved,
+        approved_state=body.approved,
         topics=body.topics,
-        limit=body.limit,
+        mode=body.mode,
     )
-    refreshed_run = await db.scalar(
-        select(EvaluationRun)
-        .options(selectinload(EvaluationRun.items))
-        .where(EvaluationRun.id == run.id)
-    )
-    assert refreshed_run is not None
-    return EvaluationRunRead.model_validate(refreshed_run)
+    return ExportBatchRead.model_validate(batch)
 
 
 @router.get("/audio-assets/{asset_id}")

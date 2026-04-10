@@ -12,5 +12,9 @@ coverage
 pnpm-lock.yaml
 __pycache__
 *.pyc
+*.tsbuildinfo
+.run/
+SCR-*.jpeg
+dpo-export-batch-*.json
 progress.md
 data/audio/

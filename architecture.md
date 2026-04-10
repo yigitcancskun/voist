@@ -2,16 +2,16 @@
 
 ## Overview
 
-voist is a monorepo for a real-time voice AI system with three connected responsibilities:
+voist is a monorepo for a real-time voice AI system with two connected responsibilities:
 
 - live RTC conversation handling
-- decision review and evaluation workflows
+- decision review workflows
 - export and dataset preparation from approved cases
 
 The repository is split into:
 
-- `apps/api`: FastAPI backend, WebSocket live session ingest, RTC orchestration, persistence, evaluation, export
-- `apps/web`: Next.js operator console for live monitoring, review, evaluation, and exports
+- `apps/api`: FastAPI backend, WebSocket live session ingest, RTC orchestration, persistence, and export
+- `apps/web`: Next.js operator console for live monitoring, review, and exports
 
 ## Monorepo Structure
 
@@ -151,14 +151,12 @@ It also:
 
 ### Review and Dataset Data
 
-`apps/api/src/models/decision.py` defines the review/evaluation/export layer:
+`apps/api/src/models/decision.py` defines the review/export layer:
 
 - `DecisionCase`: reviewable case tied to a user turn and optional response turn
 - `DecisionAssessment`: stored decision reasoning and risk metadata
 - `ExportBatch`: generated export unit
 - `ExportBatchItem`: mapping from export to included cases
-- `EvaluationRun`: replay/evaluation summary
-- `EvaluationRunItem`: per-case evaluation outcome
 
 This structure lets the system capture live calls first, then turn them into labeled and exportable data products later.
 
@@ -171,7 +169,6 @@ Main groups:
 - sessions: recent sessions and per-session detail
 - review cases: list and patch decision cases
 - export batches: list batches and create SFT exports
-- evaluations: list runs and create replay evaluations
 - audio assets: download persisted audio
 - RTC signaling: offer, ICE candidate, and hangup endpoints
 
@@ -196,7 +193,6 @@ The app is organized around operational workspaces:
 
 - `apps/web/app/rtc/page.tsx`: live monitoring and active RTC session surface
 - `apps/web/app/review/page.tsx`: review workspace for decision cases
-- `apps/web/app/evaluation/page.tsx`: replay evaluation workspace
 - `apps/web/app/exports/page.tsx`: export management workspace
 
 Each route server-loads its initial data from the backend using helpers in `apps/web/lib/api.ts`.
@@ -245,7 +241,6 @@ Covered areas include:
 - audio storage
 - export routes
 - review routes
-- evaluation routes
 - speech segmentation
 - Turkish text handling
 
@@ -260,6 +255,6 @@ At a high level, the system is designed as a pipeline:
 3. orchestrator evaluates risk and generates a response
 4. TTS output is delivered back to the operator/browser
 5. turns, audio, and decisions are persisted
-6. operators later review, evaluate, and export approved cases
+6. operators later review and export approved cases
 
 This makes the project both a live voice agent system and a quality-control data production platform.

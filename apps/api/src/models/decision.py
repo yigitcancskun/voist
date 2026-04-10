@@ -87,35 +87,3 @@ class ExportBatchItem(Base):
 
     export_batch: Mapped["ExportBatch"] = relationship(back_populates="items")
     decision_case: Mapped["DecisionCase"] = relationship(back_populates="export_items")
-
-
-class EvaluationRun(Base):
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    kind: Mapped[str] = mapped_column(String(32), index=True, default="replay")
-    created_by: Mapped[str] = mapped_column(String(128), default="")
-    filters_json: Mapped[dict] = mapped_column("filters", JSON, default=dict)
-    case_count: Mapped[int] = mapped_column(Integer, default=0)
-    match_count: Mapped[int] = mapped_column(Integer, default=0)
-    accuracy: Mapped[float] = mapped_column(default=0.0)
-    summary_json: Mapped[dict] = mapped_column("summary", JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-    items: Mapped[list["EvaluationRunItem"]] = relationship(
-        back_populates="evaluation_run",
-        cascade="all, delete-orphan",
-    )
-
-
-class EvaluationRunItem(Base):
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    evaluation_run_id: Mapped[int] = mapped_column(ForeignKey("evaluationrun.id", ondelete="CASCADE"), index=True)
-    case_id: Mapped[int] = mapped_column(ForeignKey("decisioncase.id", ondelete="CASCADE"), index=True)
-    expected_decision: Mapped[str] = mapped_column(String(32))
-    predicted_decision: Mapped[str] = mapped_column(String(32))
-    expected_topic: Mapped[str] = mapped_column(String(64), default="general")
-    predicted_topic: Mapped[str] = mapped_column(String(64), default="general")
-    matched: Mapped[bool] = mapped_column(default=False)
-    details_json: Mapped[dict] = mapped_column("details", JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-
-    evaluation_run: Mapped["EvaluationRun"] = relationship(back_populates="items")
