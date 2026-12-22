@@ -1,60 +1,68 @@
 # voist
 
-Gercek zamanli RTC voice agent prototipi. Sistem akisi:
-mikrofon -> STT -> LLM review -> TTS reply.
+Türkçe, gerçek zamanlı bir sesli çağrı merkezi ajanı prototipi (bankacılık senaryosu).
 
-## Monorepo
+```text
+mikrofon -> konuşma algılama (VAD) -> STT -> LLM -> TTS -> hoparlör
+                                       |
+                                       +-> insana devir kuralları
+                                       +-> inceleme kuyruğu -> SFT / DPO veri seti
+```
 
-- `apps/api`: FastAPI, WebSocket, SQLAlchemy, Qdrant, RTC orchestration
-- `apps/web`: Next.js operator workspace (`/rtc`, `/review`, `/exports`)
+## Neler var
 
-## Docker ile calistirma
+- WebRTC ve WebSocket üzerinden canlı görüşme
+- Silero / FireRedVAD ile konuşma algılama, kullanıcı araya girince ajanın susması (barge-in)
+- Kart kaybı, hesap blokesi gibi durumlarda insana devir kuralları
+- Görüşmeleri insan gözüyle inceleme ekranı
+- Onaylanan örnekleri SFT ve DPO formatında dışa aktarma
+- Next.js operatör paneli (`/rtc`, `/review`, `/exports`)
+
+## Durum ve sınırlar
+
+- Bu bir prototip. Backend testleri sahte bileşenlerle çalışır.
+- **Wiro bağlantısı gerçek API ile henüz denenmedi**; kod Wiro dokümanına göre yazıldı.
+  Transkriptin yanıtın hangi alanında döndüğü dokümanda belirtilmiyor.
+- Wiro'da STT ve TTS kuyruklu işler olarak çalıştığı için gecikme yüksek olabilir.
+  Bu yüzden ara transkript varsayılan olarak kapalı.
+- Bilgi tabanı yalnızca birkaç örnek bankacılık cümlesinden oluşuyor. Embedding servisi
+  tanımlanmazsa arama basit bir hash vektörüyle yapılır.
+
+## Kurulum
 
 ```bash
-cp .env.example .env
+cp .env.example .env        # WIRO_API_KEY değerini doldur
 docker compose up --build
 ```
 
-UI: `http://localhost:3000`
-API: `http://localhost:8000`
-Health: `http://localhost:8000/health`
+Panel `http://localhost:3000`, API `http://localhost:8000` adresinde açılır.
 
-## Lokal gelistirme
+Wiro anahtarı olmadan STT ve TTS devre dışı kalır; dil modeli yerine sabit yanıtlar döner.
 
-### PostgreSQL
+## Lokal geliştirme
 
 ```bash
 docker compose up -d postgres qdrant
-```
 
-Veritabani baglantisi:
-
-```bash
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5432/voist
-```
-
-### Backend
-
-```bash
 cd apps/api
 uv sync
-export $(grep -v '^#' ../../.env | xargs)
-uv run uvicorn src.main:app --reload --host 0.0.0.0 --port 8000
+uv run uvicorn src.main:app --reload --port 8000
 ```
-
-### Frontend
 
 ```bash
 pnpm install
 pnpm --filter web dev
 ```
 
-## Temel akis
+## Testler
 
-- `PostgreSQL` zorunludur. `DATABASE_URL` kullanilir.
-- `/ws/live-session` canli RTC event akisidir.
-- `/api/sessions` son oturumlar ve transcript gecmisi icin kullanilir.
-- `Qdrant` retrieval ve turn indexing icin kullanilir.
-- `/rtc` aktif test yuzeyidir.
-- `/review` manuel karar duzeltme ve kalite inceleme ekranidir.
-- `/exports` SFT ve DPO dataset ciktilari icin kullanilir.
+```bash
+cd apps/api
+uv run pytest
+```
+
+Mimari ayrıntılar: [architecture.md](architecture.md)
+
+## Lisans
+
+[MIT](LICENSE)
