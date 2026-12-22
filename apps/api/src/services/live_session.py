@@ -240,6 +240,8 @@ class LiveSessionService:
         now = time.monotonic()
         current_size = len(buffer)
         previous_size = self.partial_transcript_bytes.get(session_id, 0)
+        if not self.container.settings.stt_partial_enabled:
+            return ""
         if current_size < PARTIAL_STT_MIN_BUFFER_BYTES:
             return ""
         if (now - self.partial_transcript_at.get(session_id, 0.0)) < PARTIAL_STT_MIN_INTERVAL_S:

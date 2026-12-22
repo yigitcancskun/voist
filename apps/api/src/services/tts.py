@@ -4,6 +4,7 @@ import logging
 import httpx
 
 from src.core.config import Settings
+from src.services.wiro import download_output, run_model
 
 logger = logging.getLogger(__name__)
 
@@ -26,56 +27,31 @@ class TTSSimulator:
         return SynthesizedUtterance(text=text, route=route)
 
 
-class ProviderTTSService:
-    def __init__(self, settings: Settings, timeout: float = 60.0) -> None:
+class WiroTTSService:
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.settings = settings
-        self.timeout = timeout
+        self.transport = transport
 
     async def synthesize(self, text: str, route: str) -> SynthesizedUtterance:
-        if not self.settings.provider_api_key:
-            return SynthesizedUtterance(text=text, route=route, provider="simulator")
-
-        model_id = self.settings.provider_tts_avaz2_model_id or self.settings.provider_tts_model_id
-        params: dict[str, object] = {
-            "speaker_id": self.settings.provider_tts_speaker_id,
-            "diffusion_steps": self.settings.provider_tts_diffusion_steps,
-            "embedding_scale": self.settings.provider_tts_embedding_scale,
-        }
-
+        model = self.settings.wiro_tts_model
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(
-                    self.settings.provider_tts_url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "X-API-Key": self.settings.provider_api_key,
-                    },
-                    json={
-                        "model_id": model_id,
-                        "text": text,
-                        "params": params,
-                    },
+            async with httpx.AsyncClient(timeout=self.settings.wiro_timeout_seconds, transport=self.transport) as client:
+                task = await run_model(
+                    client,
+                    self.settings,
+                    model,
+                    json={"prompt": text, "sampleRate": "48000"},
                 )
-                response.raise_for_status()
-        except Exception as exc:
-            logger.exception("tts.synthesize_failed route=%s model_id=%s", route, model_id, exc_info=exc)
-            return SynthesizedUtterance(text=text, route=route, provider="simulator")
+                response = await download_output(client, task["outputs"][0])
+        except Exception:
+            logger.exception("tts.synthesize_failed route=%s model=%s", route, model)
+            return SynthesizedUtterance(text=text, route=route)
 
-        logger.info(
-            "tts.synthesize_ok route=%s model_id=%s provider=%s status=%s bytes=%s content_type=%s",
-            route,
-            model_id,
-            "provider",
-            response.status_code,
-            len(response.content),
-            response.headers.get("content-type", "audio/wav"),
-        )
-
+        logger.info("tts.synthesize_ok route=%s model=%s bytes=%s", route, model, len(response.content))
         return SynthesizedUtterance(
             text=text,
             route=route,
             audio_bytes=response.content,
             content_type=response.headers.get("content-type", "audio/wav"),
-            latency_ms=None,
-            provider="provider",
+            provider="wiro",
         )

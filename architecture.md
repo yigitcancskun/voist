@@ -50,8 +50,8 @@ Configuration lives in `apps/api/src/core/config.py` and is loaded from `.env`.
 Important runtime areas:
 
 - PostgreSQL connection
-- OpenAI model and embedding settings
-- Provider STT/TTS integration settings
+- language model and embedding settings
+- Wiro STT/TTS integration settings
 - Qdrant vector store settings
 - VAD, barge-in, and speech segmentation thresholds
 - local storage paths for audio and models
@@ -62,8 +62,8 @@ Important runtime areas:
 
 Main services:
 
-- `stt_adapter`: Provider STT or passthrough fallback
-- `tts_service`: Provider TTS or simulator fallback
+- `stt_adapter`: Wiro STT or passthrough fallback
+- `tts_service`: Wiro TTS or simulator fallback
 - `llm_service`: response generation
 - `audio_storage`: persists WAV assets
 - `vector_store`: Qdrant indexing and retrieval support
@@ -221,12 +221,11 @@ The system depends on several runtime layers working together:
 
 - PostgreSQL for primary persistence
 - Qdrant for vector retrieval and turn indexing
-- OpenAI for response generation
-- optional Provider APIs for STT and TTS
+- Wiro (OpenAI-compatible gateway) for response generation
+- Wiro Run API for STT and TTS
 - local audio/model storage under `data/`
 - browser microphone and WebRTC support on the frontend
 
-There are also runtime artifacts checked into the repo path, especially under `data/audio`, which appear to contain stored session audio outputs.
 
 ## Testing
 

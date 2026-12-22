@@ -10,8 +10,8 @@ class LLMService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._client = (
-            AsyncOpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
-            if settings.openai_api_key
+            AsyncOpenAI(api_key=settings.llm_api_key, base_url=settings.llm_base_url)
+            if settings.llm_api_key
             else None
         )
 
@@ -23,7 +23,7 @@ class LLMService:
             return
 
         stream = await self._client.responses.create(
-            model=self.settings.openai_model,
+            model=self.settings.llm_model,
             input=[
                 {
                     "role": "system",

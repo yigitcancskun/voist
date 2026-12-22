@@ -12,8 +12,8 @@ from src.services.retrieval import RetrievalService
 from src.services.rtc import RTCService
 from src.services.session_orchestrator import SessionOrchestrator
 from src.services.speech_segmenter import SpeechSegmenter, build_vad_service
-from src.services.stt import ProviderSTTAdapter, PassthroughSTTAdapter
-from src.services.tts import ProviderTTSService, TTSSimulator
+from src.services.stt import WiroSTTAdapter, PassthroughSTTAdapter
+from src.services.tts import WiroTTSService, TTSSimulator
 from src.services.vector_store import VectorStoreService
 
 
@@ -22,8 +22,8 @@ class ServiceContainer:
     settings: Settings
     engine: AsyncEngine
     session_factory: async_sessionmaker
-    stt_adapter: PassthroughSTTAdapter | ProviderSTTAdapter
-    tts_service: TTSSimulator | ProviderTTSService
+    stt_adapter: PassthroughSTTAdapter | WiroSTTAdapter
+    tts_service: TTSSimulator | WiroTTSService
     llm_service: LLMService
     audio_storage: AudioStorageService
     vector_store: VectorStoreService
@@ -38,8 +38,8 @@ class ServiceContainer:
 def build_container(settings: Settings) -> ServiceContainer:
     engine = create_engine(settings)
     session_factory = create_session_factory(engine)
-    stt_adapter = ProviderSTTAdapter(settings) if settings.provider_api_key else PassthroughSTTAdapter(settings)
-    tts_service = ProviderTTSService(settings) if settings.provider_api_key else TTSSimulator(settings)
+    stt_adapter = WiroSTTAdapter(settings) if settings.wiro_api_key else PassthroughSTTAdapter(settings)
+    tts_service = WiroTTSService(settings) if settings.wiro_api_key else TTSSimulator(settings)
     llm_service = LLMService(settings)
     audio_storage = AudioStorageService(settings)
     vector_store = VectorStoreService(settings)

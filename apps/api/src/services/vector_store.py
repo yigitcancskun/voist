@@ -45,8 +45,8 @@ class VectorStoreService:
             else None
         )
         self._embed_client = (
-            AsyncOpenAI(api_key=settings.openai_api_key, base_url=settings.openai_base_url)
-            if settings.openai_api_key
+            AsyncOpenAI(api_key=settings.embedding_api_key, base_url=settings.embedding_base_url)
+            if settings.embedding_api_key
             else None
         )
         self._ready = False

@@ -4,6 +4,7 @@ from typing import Protocol
 import httpx
 
 from src.core.config import Settings
+from src.services.wiro import download_output, run_model
 
 
 @dataclass(slots=True)
@@ -28,10 +29,10 @@ class PassthroughSTTAdapter:
         return TranscriptSegment(text="", confidence=None)
 
 
-class ProviderSTTAdapter:
-    def __init__(self, settings: Settings, timeout: float = 60.0) -> None:
+class WiroSTTAdapter:
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.settings = settings
-        self.timeout = timeout
+        self.transport = transport
 
     async def validate_segment(self, text: str, confidence: float | None) -> TranscriptSegment:
         return TranscriptSegment(text=text.strip(), confidence=confidence)
@@ -39,26 +40,28 @@ class ProviderSTTAdapter:
     async def transcribe_audio(self, audio_bytes: bytes, audio_format: str = "wav") -> TranscriptSegment:
         if not audio_bytes:
             return TranscriptSegment(text="", confidence=None)
-        if not self.settings.provider_api_key:
-            raise RuntimeError("PROVIDER_API_KEY is not configured")
 
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            response = await client.post(
-                self.settings.provider_stt_url,
-                headers={"X-Api-Key": self.settings.provider_api_key},
-                files={
-                    "file": (
-                        f"sample.{audio_format}",
-                        audio_bytes,
-                        f"audio/{audio_format}",
-                    )
-                },
+        async with httpx.AsyncClient(timeout=self.settings.wiro_timeout_seconds, transport=self.transport) as client:
+            task = await run_model(
+                client,
+                self.settings,
+                self.settings.wiro_stt_model,
+                data={"language": "Turkish", "diarization": "false"},
+                files={"inputAudio": (f"sample.{audio_format}", audio_bytes, f"audio/{audio_format}")},
             )
-            response.raise_for_status()
+            payload = await self._read_result(client, task)
 
-        payload = response.json() if "application/json" in response.headers.get("content-type", "") else response.text
-        transcript = self._extract_transcript(payload)
-        return TranscriptSegment(text=transcript, confidence=None)
+        return TranscriptSegment(text=self._extract_transcript(payload), confidence=None)
+
+    async def _read_result(self, client: httpx.AsyncClient, task: dict) -> object:
+        # Dokümanda transkriptin yeri belirtilmiyor: önce metin/JSON çıktı dosyası,
+        # yoksa "debugoutput" alanı okunur.
+        for output in task.get("outputs") or []:
+            content_type = str(output.get("contenttype", ""))
+            if content_type.startswith("text/") or "json" in content_type:
+                response = await download_output(client, output)
+                return response.json() if "json" in content_type else response.text
+        return task.get("debugoutput") or ""
 
     def _extract_transcript(self, payload: object) -> str:
         if isinstance(payload, str):

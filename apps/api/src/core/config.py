@@ -20,9 +20,21 @@ class Settings(BaseSettings):
     api_port: int = 8000
     web_origin: str = "http://localhost:3000"
 
-    openai_api_key: str | None = None
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-5.4-mini"
+    # Wiro: dil modeli, konuşma tanıma ve ses üretimi tek anahtarla.
+    wiro_api_key: str | None = None
+    wiro_api_secret: str | None = None
+    wiro_api_url: str = "https://api.wiro.ai/v1"
+    wiro_stt_model: str = "openai/whisper-large-v3-turbo-turkish"
+    wiro_tts_model: str = "canberkkkkkk/ema-lightning"
+    wiro_timeout_seconds: float = 60.0
+    llm_base_url: str = "https://llm.wiro.ai/v1"
+    llm_model: str = "openai/gpt-5-4-mini"
+    # Her ara transkript ayrı bir ücretli STT işi olduğu için kapalı.
+    stt_partial_enabled: bool = False
+
+    # Wiro embedding sunmuyor. Boş bırakılırsa basit bir hash vektörü kullanılır.
+    embedding_api_key: str | None = None
+    embedding_base_url: str = "https://api.openai.com/v1"
     embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = 1536
     agent_profile: str = "turkish_banking"
@@ -33,15 +45,6 @@ class Settings(BaseSettings):
         default="postgresql+asyncpg://postgres:postgres@localhost:5432/voist",
         validation_alias=AliasChoices("DATABASE_URL"),
     )
-
-    provider_api_key: str | None = Field(default=None, validation_alias=AliasChoices("PROVIDER_API_KEY"))
-    provider_tts_url: str = "https://tts.example.com/synthesize"
-    provider_stt_url: str = "https://stt.example.com/transcribe"
-    provider_tts_model_id: str = "00000000-0000-0000-0000-000000000001"
-    provider_tts_avaz2_model_id: str = "00000000-0000-0000-0000-000000000002"
-    provider_tts_speaker_id: int = 0
-    provider_tts_diffusion_steps: int = 5
-    provider_tts_embedding_scale: float = 1.0
 
     audio_storage_path: str = str(REPO_ROOT / "data" / "audio")
     qdrant_url: str = "http://localhost:6333"
@@ -76,6 +79,13 @@ class Settings(BaseSettings):
     toxicity_intent_severity_multiplier: float = 3.0
 
     rag_context_limit: int = 4
+
+    @property
+    def llm_api_key(self) -> str | None:
+        # "Signature" tipi Wiro projeleri LLM için anahtarı "key:secret" biçiminde ister.
+        if self.wiro_api_key and self.wiro_api_secret:
+            return f"{self.wiro_api_key}:{self.wiro_api_secret}"
+        return self.wiro_api_key
 
     @property
     def resolved_database_url(self) -> str:
