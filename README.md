@@ -1,8 +1,8 @@
-<p align="center"><img src="assets/readme/cagri.gif" width="840" alt="Gece vakti İstanbul'da biri telefonda &quot;Kartımı kaybettim, ne yapmalıyım?&quot; diyor. Ses telefon hattından geçip kulaklık takmış bir bilgisayara ulaşıyor. Bilgisayar &quot;Talebinizi aldım. Hemen kontrol ediyorum.&quot; diye yanıtlıyor."></p>
+<p align="center"><img src="assets/readme/cagri.gif" width="840" alt="Gün batımında İstanbul'da biri telefonda &quot;Kartımı kaybettim, ne yapmalıyım?&quot; diyor. Ses telefon hattından geçip kulaklık takmış bir bilgisayara ulaşıyor. Bilgisayar &quot;Talebinizi aldım. Hemen kontrol ediyorum.&quot; diye yanıtlıyor."></p>
 
 # Voist
 
-**Voist, Türkçe konuşan bir bankacılık çağrı merkezi ajanı prototipidir.** Müşteriyi dinler, sesle cevap verir, riskli bir şey duyduğunda konuşmayı insana devreder ve her kararı bir insanın inceleyip eğitim verisine çevirebileceği bir kayda dönüştürür. Cevabı dil modeli yazar; "bu konuşma insana gitmeli mi?" sorusuna ise okunabilir kurallar karar verir.
+**Voist, Türkçe konuşan bir bankacılık çağrı merkezi ajanı prototipidir.** Müşteriyi dinler, sesle cevap verir, riskli bir şey duyduğunda cevap vermeyi bırakıp konuşmayı insana devredilecek diye işaretler ve kararlarını bir insanın inceleyip eğitim verisine çevirebileceği bir kayda dönüştürür. Cevabı dil modeli yazar; "bu konuşma insana gitmeli mi?" sorusuna ise okunabilir kurallar karar verir.
 
 > **Müşteri:** Kartımı kaybettim, ne yapmalıyım?
 >
@@ -20,13 +20,13 @@ Bu konuşma **temsilîdir**, gerçek bir çağrıdan alınmadı. Ajanın ilk cev
 
 Operatör panelinde mikrofon açılınca ses WebRTC ile sunucuya akar. Müşterinin cümlesinin bittiğine sunucu kendi karar verir: Silero VAD her 32 ms'lik çerçeveyi puanlar, arka arkaya iki çerçeve konuşma derse söz başlar, yaklaşık 1,1 saniyelik sessizlik sözü kapatır. Başlama eşiği (0,52) bitiş eşiğinden (0,35) yüksektir, böylece cümle ortasındaki kısık bir hece konuşmayı bölmez.
 
-Konuşma tanıma ücretli bir iş olduğundan, kapanan parçanın ses enerjisi çok düşükse Wiro'ya hiç gönderilmez. Geçen parça Whisper'ın Türkçe modeline gider; müşterinin sesi diske, metni veritabanına yazılır.
+Kapanan parçanın ses enerjisi çok düşükse Wiro'ya hiç gönderilmez; her gönderim ayrı bir ücretli iştir. Geçen parça Whisper'ın Türkçe modeline gider; müşterinin sesi diske, metni veritabanına yazılır.
 
 <details>
 <summary><strong>Ayrıntılar: sesin yolu ve küçük kararlar</strong></summary>
 
 - WebRTC'den gelen ses 16 kHz, tek kanallı PCM'e çevrilir. WebSocket `audio.chunk` olayıyla base64 ses de kabul eder; panel bunu kullanmaz.
-- Konuşmanın hemen öncesindeki 220 ms parçaya eklenir, böylece ilk hece kesilmez. Tek bir söz en fazla 12 saniyedir.
+- Konuşmanın hemen öncesindeki yaklaşık 220 ms parçaya eklenir, böylece ilk hece kesilmez. Tek bir söz en fazla 12 saniyedir.
 - Silero yüklenemezse basit bir ses enerjisi ölçümü devreye girer.
 - Aynı transkript 8 saniye içinde ikinci kez gelirse yok sayılır.
 - Ara transkript (`STT_PARTIAL_ENABLED`) varsayılan olarak kapalıdır, çünkü her biri ayrı bir ücretli iştir.
@@ -37,7 +37,7 @@ Kod: [`rtc.py`](apps/api/src/services/rtc.py) · [`speech_segmenter.py`](apps/ap
 
 ## 2. Karar veriyor
 
-<p align="center"><img src="assets/readme/karar.gif" width="840" alt="Cümleler bir rayda ilerleyip politika, kalite ve belirsizlik lambalarının altından geçiyor. Kart kaybı cümlesi ajana gidiyor. SMS kodu cümlesinde politika lambası yanıyor ve makas insana dönüyor."></p>
+<p align="center"><img src="assets/readme/karar.gif" width="840" alt="Cümleler bir rayda ilerleyip politika, kalite ve belirsizlik lambalarının altından geçiyor. Kart kaybı cümlesi ajana gidiyor. SMS kodu cümlesinde politika lambası kırmızı yanıyor ve makas insana dönüyor."></p>
 
 Metin dil modeline gitmeden önce üç riskten geçer: politika, kalite ve belirsizlik. Biri `high` olursa model **hiç çağrılmaz**. "Kartımı kaybettim, ne yapmalıyım?" cümlesi kalite kuralından yalnızca 1 puan alır ve ajana gider. "SMS kodumu söyleyeyim mi?" cümlesi ise gizli bilgi kuralından (`policy.secret_or_auth`) 4 puan alır ve politika riski yanar.
 
@@ -50,7 +50,7 @@ Metin küçük harfe çevrilip Türkçe karakterlerden arındırılır, sonra pu
 
 | Risk | Neye bakar | Yüksek eşiği |
 | --- | --- | --- |
-| Politika | Temsilci isteği, şifre/PIN/CVV/OTP, kart numarası, IBAN, TC kimlik, isteğe bağlı küfür ve hakaret modeli | 4 puan |
+| Politika | Temsilci isteği, PIN/CVV/OTP ve bazı şifre ifadeleri, kart numarası, IBAN, TC kimlik, isteğe bağlı küfür ve hakaret modeli | 4 puan |
 | Kalite | Kuruma özel bilgi isteyen sorular, hesap veya paraya dokunan vakalar | 3 puan |
 | Belirsizlik | Muğlak ifade, çok kısa cümle, konu tanınamaması, "acil" veya "hemen" | 3 puan |
 
@@ -65,7 +65,7 @@ Metin küçük harfe çevrilip Türkçe karakterlerden arındırılır, sonra pu
 | Kural | Puan | Örnek tetikleyiciler |
 | --- | --- | --- |
 | `escalation.customer_requested` | Politika +5 | "temsilciye bağla", "beni aktar", "insanla konuşmak istiyorum" |
-| `policy.secret_or_auth` | Politika +4 | "şifrem", "pin", "cvv", "güvenlik kodu", "otp", "sms kodu" |
+| `policy.secret_or_auth` | Politika +4 | "pin", "cvv", "güvenlik kodu", "otp", "sms kodu"; "şifrem" yalnızca ardından boşluk gelirse ("şifremi" eşleşmez) |
 | `policy.sensitive_data` | Politika +3 | "kart numaram", "ibanım", "tc kimlik", "hesap numaram" |
 | `toxicity.high` | Politika +4 | Yalnızca `TOXICITY_ENABLED=true` iken, skor 0,85 ve üstü |
 | `quality.policy_specific_guidance` | Kalite +2 | "ne kadar sürer", "neden reddedildi", "hangi belgeler" |
@@ -73,8 +73,10 @@ Metin küçük harfe çevrilip Türkçe karakterlerden arındırılır, sonra pu
 | `quality.high_impact_workflow` | Kalite +2 | Kayıp kart ya da hesap blokesi konusunda "maaşım", "etkilenir", "yeniden aç" |
 | `uncertainty.ambiguous_request` | Belirsizlik +2 | "bir şey oldu", "sorun var", "çözemedim" |
 | `uncertainty.short_request` | Belirsizlik +1 | Üç kelime veya daha kısa |
-| `uncertainty.topic_unknown` | Belirsizlik +1 | Konu aşağıdakilerden biri değil |
+| `uncertainty.topic_unknown` | Belirsizlik +1 | Konu aşağıdaki beş konudan biri değil |
 | `uncertainty.urgency_signal` | Belirsizlik +1 | "acil", "hemen" |
+
+Üç riskte de 2 puan `medium` sayılır. Kart numarası, IBAN veya TC kimlik tek başına 3 puandır ve devir için yetmez; bu cümle dil modeline gider.
 
 Tanınan konular: `lost_card`, `loan_application`, `account_block`, `limit_increase`, `password_operations`, bunların dışında `general`. Şifre işlemleri konusunda politika riski `medium` çıkarsa `high` sayılır.
 
@@ -88,14 +90,14 @@ Kod: [`handoff.py`](apps/api/src/services/handoff.py) · [`session_orchestrator.
 
 <p align="center"><img src="assets/readme/cevap.gif" width="840" alt="Kulaklıklı bilgisayar raftaki notlara bakıyor, yanıtı yazıyor ve hoparlörden söylüyor."></p>
 
-Ajan önce örnek bankacılık notlarında arama yapar; bu adımın bütçesi 0,45 saniyedir ve yetişemezse müşteri bekletilmez. Model kısa, sakin, en fazla iki cümlelik bir cevap yazar; token'lar geldikçe panele akar. Cevabın tamamı hazır olunca seslendirilir ve diske kaydedilir.
+Ajan önce örnek bankacılık notlarını bağlam olarak toplar; bu adımın bütçesi 0,45 saniyedir ve yetişemezse müşteri bekletilmez. Modelden kısa, sakin ve en fazla iki cümlelik bir cevap istenir; token'lar geldikçe panele akar. Cevabın tamamı hazır olunca seslendirilir ve diske kaydedilir.
 
 Seslendirmeden önce metin sese uygun hale getirilir ("yazın" yerine "söyleyin", Markdown işaretleri yok) ve **ajanın kendi cevabı da devir kurallarından geçer**. Model kendi kendine "sizi temsilciye aktarayım" derse o cevap okunmaz, sistemin devir akışı çalışır.
 
 <details>
 <summary><strong>Ayrıntılar: bağlam, model ve oynatma</strong></summary>
 
-- Bağlam, Qdrant aramasının sonuçları ve anahtar kelimeye bağlı elle yazılmış ipuçlarından oluşur; en fazla 4 cümle.
+- Bağlam en fazla 4 cümledir: önce Qdrant sonuçları, yer kalırsa anahtar kelimeye bağlı elle yazılmış ipuçları.
 - Cevap 90 çıktı token'ıyla sınırlıdır. Model hata verirse hazır bir yanıt kullanılır.
 - Ses 48 kHz istenir. Panel, WebSocket'ten gelen sesi çalar; WebRTC hattındaki kopyayı sessizde tutar. Ses üretimi başarısız olursa tarayıcının Türkçe sesi metni okur.
 - Her cevabın bir oynatma kimliği vardır. Yeni bir döngü başlayınca eski token ve sesler geçersiz sayılır.
@@ -109,7 +111,7 @@ Kod: [`retrieval.py`](apps/api/src/services/retrieval.py) · [`llm.py`](apps/api
 
 <p align="center"><img src="assets/readme/inceleme.gif" width="840" alt="Masadaki inceleyici bir görüşme kartına onay damgası vuruyor. Onaylanan kart SFT ve DPO disketlerine kaydediliyor."></p>
 
-Canlı görüşmedeki her cevap ve her devir, `pending` durumunda bir karar kaydı olur. `/review` ekranında bir insan kaydı onaylar ya da reddeder, **beklenen cevabı** yazar (ajan aslında ne demeliydi?), etiketler ve üç riske 1–3 arası puan verir. Canlı ekranda bir ajan balonuna tıklayarak görüşme sürerken de inceleme kaydı açılabilir.
+Canlı görüşmedeki her cevap ve görüşmenin ilk devri, `pending` durumunda bir karar kaydı olur. `/review` ekranında bir insan kaydı onaylar ya da reddeder, **beklenen cevabı** yazar (ajan aslında ne demeliydi?), etiketler ve üç riske 1–3 arası puan verir. Canlı ekranda bir ajan balonuna tıklayarak görüşme sürerken de ayrı bir inceleme kaydı açılabilir; otomatik kayıt yerinde kalır.
 
 `/exports` ekranı yalnızca onaylanan kayıtlardan SFT ve DPO paketleri üretir. Böylece ajanın yanlış cevabı ile insanın düzeltmesi yan yana eğitim verisine dönüşür.
 
@@ -163,17 +165,30 @@ Kod: [`exporter.py`](apps/api/src/services/exporter.py) · [`review-workspace.ts
 - **Sözünü kesemezsiniz.** Araya girme (barge-in) yoktur; ajan bitirene kadar dinlemez.
 - **Önceki cümleyi hatırlamaz.** Modele ve devir kurallarına yalnızca müşterinin son sözü gider.
 - **Temsilciye gerçekten bağlamaz.** Cümle okunur ve durum kaydedilir; telefon ya da çağrı merkezi entegrasyonu yoktur.
-- **Bankacılık işlemi yapamaz.** Kart kapatamaz, hesap göremez.
-- **Korumasızdır.** Kimlik doğrulama ve yetkilendirme yoktur; canlı olaylar bağlı tüm istemcilere yayınlanır. Herkese açık bir sunucuya koymayın.
-- **Ölçülmemiştir.** Gecikme ve doğruluk ölçülmedi. STT ve TTS Wiro'da kuyruklu işler olduğu ve seslendirme için cevabın tamamı beklendiği için gecikme yüksek olabilir.
-- **Wiro ile denenmemiştir.** Kod Wiro dokümanına göre yazıldı; transkriptin yanıtın hangi alanında döndüğü dokümanda belirtilmiyor.
+- **Bankacılık işlemi yapamaz.** Kart kapatamaz, hesap göremez; hazır yanıtlardaki "işlemi başlatıyorum" gibi sözlerin arkasında gerçek bir işlem yoktur.
+- **Kimlik doğrulaması yoktur.** Yetkilendirme de yoktur; herkese açık bir sunucuya koymayın.
+- **Kişisel veriyi korumaz.** Ses diske, metin PostgreSQL ve Qdrant'a maskelenmeden yazılır, ikisi de Wiro'ya gönderilir. Saklama süresi ve silme özelliği yoktur; gerçek müşteri verisiyle kullanmayın.
+- **Kuralları kelime eşleştirir.** "pin" kalıbı "yapınca" içinde de geçtiği için "Ödeme yapınca hata alıyorum" gereksiz yere devredilir; "Temsilciye bağlanmak istemiyorum" da devir sayılır.
+- **Ölçülmedi, Wiro ile denenmedi.** Gecikme ve doğruluk ölçülmedi; kod Wiro dokümanına göre yazıldı ve gerçek API ile henüz çalıştırılmadı.
+
+<details>
+<summary><strong>Bilinen pürüzler</strong></summary>
+
+- **Docker içinde sesli görüşme denenmedi.** Compose yalnızca TCP 8000'i yayınlıyor, WebRTC sesi ise UDP kullanıyor.
+- **Devirden sonrası yarım.** Görüşmeyi panel kapatır; sunucu aynı oturuma gelen yeni metne cevap vermeyi sürdürür. İkinci bir devir cevapsız ve karar kaydı oluşturmadan geçer.
+- **Canlı olaylar herkese gider.** Bağlı tüm WebSocket istemcileri bütün görüşmelerin olaylarını alır.
+- **Gecikme yüksek olabilir.** STT ve TTS'te işin bitmesi, seslendirme için de cevabın tamamı beklenir.
+- **Transkriptin yeri belirsiz.** Yanıtın hangi alanında döndüğü Wiro dokümanında belirtilmiyor.
 - **Testler uçtan uca değildir.** Dış servisler yerine sahte bileşenlerle çalışır.
-- **Bilgisi küçüktür.** Dört örnek cümle vardır. Arama dördünü de getirdiğinde anahtar kelime ipuçları sınırın dışında kalır. Embedding servisi tanımlanmazsa basit bir hash vektörü kullanılır ve anlam benzerliği yakalanmaz.
-- **Kuralları kelime eşleştirir.** Kısa kalıplar başka bir kelimenin içinde de eşleşebilir.
+- **Bilgisi küçüktür.** Dört örnek not vardır ve sınır da dört olduğu için Qdrant çalışırken her soruda dördü birden modele gider; arama şimdilik seçim yapmaz. Anahtar kelime ipuçları yalnızca Qdrant sonuç vermezse kullanılır.
+- **Hash vektörü anlam yakalamaz.** Embedding servisi tanımlanmazsa arama basit bir hash vektörüyle yapılır.
+- **Kısa kalıplar her yerde eşleşir.** "pin", "hepinize" içinde de geçer. Ajanın kendi cevabı da aynı kurallardan geçtiği için içinde "yapın" geçen bir cevap devre dönüşür.
+
+</details>
 
 ## Sen de ara
 
-Gerekenler: Docker, [pnpm](https://pnpm.io/) ve bir Wiro API anahtarı.
+Gerekenler: Docker, Node.js 20, [pnpm](https://pnpm.io/) ve bir Wiro API anahtarı.
 
 ```bash
 cp .env.example .env        # WIRO_API_KEY değerini doldur
@@ -183,7 +198,7 @@ docker compose up --build
 
 Panel `http://localhost:3000`, API `http://localhost:8000` adresinde açılır. Postgres ve Qdrant da aynı komutla başlar. İlk derleme PyTorch gibi büyük paketleri indirir. Wiro projeniz "Signature" tipindeyse `WIRO_API_SECRET` değerini de doldurun.
 
-**Anahtar olmadan** konuşma tanıma ve ses üretimi çalışmaz, dil modeli yerine sabit yanıtlar döner. Panelden sesle konuşamazsınız, ama kuralları ve inceleme akışını WebSocket'e metin göndererek deneyebilirsiniz. API ayaktayken tarayıcı konsolunda:
+**Anahtar olmadan** konuşma tanıma ve ses üretimi çalışmaz, dil modeli yerine sabit yanıtlar döner. Panelden sesle konuşamazsınız, ama kuralları ve inceleme akışını WebSocket'e metin göndererek deneyebilirsiniz. API ayaktayken `http://localhost:3000` sekmesinin tarayıcı konsolunda:
 
 ```js
 const ws = new WebSocket("ws://localhost:8000/ws/live-session");
@@ -194,12 +209,12 @@ ws.onopen = () => {
 };
 ```
 
-Oluşan kayıt `/review` ekranında görünür.
+Oluşan kayıt `/review` ekranında görünür; sayfa açıksa yenileyin. Başka bir cümle için kodu baştan çalıştırın, her deneme yeni bir görüşme olsun.
 
 <details>
 <summary><strong>Ayar tablosu</strong></summary>
 
-Ayarlar ortam değişkenlerinden ya da `.env` dosyasından okunur. Tamamı [`config.py`](apps/api/src/core/config.py) içindedir.
+Ayarlar ortam değişkenlerinden ya da `.env` dosyasından okunur. Tamamı [`config.py`](apps/api/src/core/config.py) içindedir. Docker Compose ile çalışırken `DATABASE_URL`, `QDRANT_URL`, `WEB_ORIGIN` ve `AUDIO_STORAGE_PATH` değerlerini `docker-compose.yml` belirler; `.env` içindekiler kullanılmaz.
 
 | Değişken | Varsayılan | Açıklama |
 | --- | --- | --- |
@@ -219,7 +234,7 @@ Ayarlar ortam değişkenlerinden ya da `.env` dosyasından okunur. Tamamı [`con
 | `SILERO_VAD_END_THRESHOLD` | `0.35` | Konuşma bitiş eşiği |
 | `SILERO_VAD_MIN_SILENCE_MS` | `1100` | Sözü kapatan sessizlik |
 | `SILERO_VAD_MAX_UTTERANCE_MS` | `12000` | Tek sözün üst sınırı |
-| `TOXICITY_ENABLED` | `false` | Türkçe küfür ve hakaret sınıflandırıcısı; ilk kullanımda model indirilir |
+| `TOXICITY_ENABLED` | `false` | Türkçe küfür ve hakaret sınıflandırıcısı (deneysel, bu bağımlılıklarla denenmedi; model hazırlanamazsa sessizce devre dışı kalır) |
 | `TOXICITY_TRIGGER_SCORE` | `0.85` | Devri tetikleyen skor |
 | `EMBEDDING_API_KEY` | boş | OpenAI uyumlu embedding servisi; boşsa hash vektörü |
 | `EMBEDDING_BASE_URL` | `https://api.openai.com/v1` | Embedding adresi |
@@ -267,6 +282,8 @@ Ayarlar ortam değişkenlerinden ya da `.env` dosyasından okunur. Tamamı [`con
 
 ## Geliştirme ve testler
 
+Önce `.env` dosyasını yukarıdaki gibi oluşturun. Node.js 20, Python 3.11 veya üstü ve [uv](https://docs.astral.sh/uv/) gerekir.
+
 ```bash
 docker compose up -d postgres qdrant
 
@@ -275,6 +292,8 @@ uv sync
 uv run uvicorn src.main:app --reload --port 8000
 ```
 
+Yerelde çalıştırırken `.env` içindeki `AUDIO_STORAGE_PATH` satırını silin; yoksa ses kayıtları git'in yok saymadığı `apps/api/data/audio` klasörüne yazılır.
+
 Ayrı bir terminalde, depo kökünden:
 
 ```bash
@@ -282,14 +301,14 @@ pnpm install
 pnpm --filter web dev
 ```
 
-Python 3.11 veya üstü ve [uv](https://docs.astral.sh/uv/) gerekir. `make api`, `make web` ve `make test` kısayolları da vardır.
+`make api`, `make web` ve `make test` kısayolları da vardır.
 
 ```bash
 cd apps/api
 uv run pytest
 ```
 
-Testler [`apps/api/tests`](apps/api/tests) altındadır; devir kuralları, ses bölme, orkestrasyon, dışa aktarma, inceleme uçları ve Wiro istemcisi gibi parçaları sınar. Web tarafında otomatik test yoktur. Daha fazla teknik ayrıntı için [architecture.md](architecture.md) var; kodla çeliştiği yerde kod geçerlidir.
+Testler [`apps/api/tests`](apps/api/tests) altındadır; devir kuralları, ses bölme, orkestrasyon, dışa aktarma, inceleme uçları ve Wiro istemcisi gibi parçaları sınar. Web tarafında otomatik test yoktur. Daha fazla teknik ayrıntı için [architecture.md](architecture.md) var; o belge kaldırılmış araya girme özelliğini hâlâ anlatıyor. Kodla çeliştiği yerde kod geçerlidir.
 
 <details>
 <summary><strong>Ekranlar, HTTP ve WebSocket uçları</strong></summary>
@@ -312,7 +331,7 @@ Testler [`apps/api/tests`](apps/api/tests) altındadır; devir kuralları, ses b
 | `POST` | `/api/exports/dpo` | DPO paketi (`train` veya `debug`) |
 | `GET` | `/api/audio-assets/{id}` | Kayıtlı ses dosyası |
 | `POST` | `/api/rtc/sessions/{id}/offer` | WebRTC teklifi, cevap döner |
-| `POST` | `/api/rtc/sessions/{id}/ice-candidate` | ICE adayı |
+| `POST` | `/api/rtc/sessions/{id}/ice-candidate` | ICE adayı (panel kullanmaz, şu an çalışmıyor) |
 | `DELETE` | `/api/rtc/sessions/{id}` | Bağlantıyı kapatma |
 | `WS` | `/ws/live-session` | Canlı görüşme olayları |
 
