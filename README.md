@@ -174,7 +174,7 @@ Kod: [`exporter.py`](apps/api/src/services/exporter.py) · [`review-workspace.ts
 <details>
 <summary><strong>Bilinen pürüzler</strong></summary>
 
-- **Docker içinde sesli görüşme denenmedi.** Compose yalnızca TCP 8000'i yayınlıyor, WebRTC sesi ise UDP kullanıyor.
+- **Docker içinde sesli görüşme denenmedi.** Compose, API için yalnızca TCP 8000 portunu yayınlıyor, WebRTC sesi ise UDP kullanıyor.
 - **Devirden sonrası yarım.** Görüşmeyi panel kapatır; sunucu aynı oturuma gelen yeni metne cevap vermeyi sürdürür. İkinci bir devir cevapsız ve karar kaydı oluşturmadan geçer.
 - **Canlı olaylar herkese gider.** Bağlı tüm WebSocket istemcileri bütün görüşmelerin olaylarını alır.
 - **Gecikme yüksek olabilir.** STT ve TTS'te işin bitmesi, seslendirme için de cevabın tamamı beklenir.
