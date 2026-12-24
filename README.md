@@ -1,5 +1,15 @@
 # voist
 
+<p align="left">
+  <a href="https://github.com/yigitcancskun/voist"><img src="https://img.shields.io/badge/GitHub-yigitcancskun%2Fvoist-181717?style=flat-square&logo=github&logoColor=white" alt="GitHub" /></a>
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
+  <img src="https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
+  <img src="https://img.shields.io/badge/PyTorch-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch" />
+  <img src="https://img.shields.io/badge/WebRTC-333333?style=flat-square&logo=webrtc&logoColor=white" alt="WebRTC" />
+  <img src="https://img.shields.io/badge/Next.js-000000?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/yigitcancskun/voist?style=flat-square" alt="License" /></a>
+</p>
+
 Türkçe, gerçek zamanlı bir sesli çağrı merkezi ajanı prototipi (bankacılık senaryosu).
 
 ```text
